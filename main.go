@@ -135,6 +135,24 @@ type App struct {
 	Revisions       []DeploymentRevision `json:"revisions,omitempty"`
 }
 
+// AppView 是 GET /api/apps 的返回结构：在 App 之上补一个集群里真实的工作负载名。
+// 不把工作负载名存进 App，是因为 App 会被持久化到 state.json，
+// 而名字只是派生值，存下来会出现「改了应用名、记录里还是旧名」的不一致。
+type AppView struct {
+	App
+	DeploymentName string `json:"deploymentName"`
+}
+
+// appDeploymentName 返回应用在集群中的工作负载名。
+// 已接管的现有服务用自己的 Workload；原生管理的按 kubeName + idSuffix 拼接，
+// 与建工作负载时的命名规则保持一致。
+func appDeploymentName(app App) string {
+	if strings.TrimSpace(app.Workload) != "" {
+		return app.Workload
+	}
+	return "mp-" + kubeName(app.Name) + "-" + idSuffix(app.ID)
+}
+
 type Database struct {
 	ID             string           `json:"id"`
 	Name           string           `json:"name"`
@@ -798,10 +816,11 @@ func (a *API) apps(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		items := a.store.Snapshot().Apps
-		for i := range items {
-			items[i] = redactApp(items[i])
+		views := make([]AppView, 0, len(items))
+		for _, item := range items {
+			views = append(views, AppView{App: redactApp(item), DeploymentName: appDeploymentName(item)})
 		}
-		writeJSON(w, 200, items)
+		writeJSON(w, 200, views)
 	case http.MethodPost:
 		var input App
 		if err := decodeJSON(r, &input); err != nil {
