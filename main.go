@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -1083,6 +1084,21 @@ func appendAudit(s *State, action, resource, message string, meta map[string]any
 	}
 }
 
+// detachCancellation 让请求的处理过程不随客户端断开而中断。
+//
+// 面板一般挂在 Cloudflare 后面，而 CF 对单次请求有约 100 秒的等待上限：
+// 镜像构建动辄 5–10 分钟，一到点 CF 就掐断连接，Go 里的 r.Context() 随之取消，
+// 正在执行的远程构建被一起杀掉，界面只剩一句「部署失败: context canceled」。
+// 把上下文与客户端连接解绑之后，构建照常跑完、状态照常落盘；
+// 前端每 3 秒轮询一次应用状态，刷新就能看到最新进度。
+//
+// 面板没有流式响应（无 SSE / 无 Flush），解绑不会造成长连接泄漏。
+func detachCancellation(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithoutCancel(r.Context())))
+	})
+}
+
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
@@ -1231,7 +1247,7 @@ func main() {
 	if listen == "" {
 		listen = "127.0.0.1:9080"
 	}
-	server := &http.Server{Addr: listen, Handler: securityHeaders(mux), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 20 * time.Minute, WriteTimeout: 20 * time.Minute, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
+	server := &http.Server{Addr: listen, Handler: securityHeaders(detachCancellation(mux)), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 20 * time.Minute, WriteTimeout: 20 * time.Minute, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	go api.runGitAutoDeploy()
 	go api.runCaddyReconciler()
 	go api.runAutoMaintenance()
