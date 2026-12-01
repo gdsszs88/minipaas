@@ -141,6 +141,12 @@ type App struct {
 type AppView struct {
 	App
 	DeploymentName string `json:"deploymentName"`
+	// VolumeName / VolumeMount 取自集群里工作负载的真实挂载，不靠命名推算。
+	// VolumeVerified 为 false 时表示这次没能读到集群（例如 SSH 不通），
+	// 此时前端显示「卷状态未知」，不能当成「未挂卷」。
+	VolumeName     string `json:"volumeName,omitempty"`
+	VolumeMount    string `json:"volumeMount,omitempty"`
+	VolumeVerified bool   `json:"volumeVerified"`
 }
 
 // appDeploymentName 返回应用在集群中的工作负载名。
@@ -296,6 +302,9 @@ type API struct {
 	maintenance        *MaintenanceStore
 	maintenanceMu      sync.Mutex
 	maintenanceRunning bool
+
+	// volumeCache 缓存工作负载的持久卷挂载情况，供应用列表展示。
+	volumeCache volumeCache
 }
 
 func (a *API) passwordMatches(value string) bool {
@@ -816,9 +825,14 @@ func (a *API) apps(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		items := a.store.Snapshot().Apps
+		volumes, verified := a.appVolumes(r.Context())
 		views := make([]AppView, 0, len(items))
 		for _, item := range items {
-			views = append(views, AppView{App: redactApp(item), DeploymentName: appDeploymentName(item)})
+			view := AppView{App: redactApp(item), DeploymentName: appDeploymentName(item), VolumeVerified: verified}
+			if volume, ok := volumeFor(volumes, item, view.DeploymentName); ok {
+				view.VolumeName, view.VolumeMount = volume.ClaimName, volume.MountPath
+			}
+			views = append(views, view)
 		}
 		writeJSON(w, 200, views)
 	case http.MethodPost:
