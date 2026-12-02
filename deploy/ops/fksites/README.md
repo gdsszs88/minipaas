@@ -9,6 +9,7 @@
 |---|---|---|---|---|---|
 | dujiao-next 发卡 | `djsfk` | `mp-djsfk-d02140` | fk1.smile520.top | `mp-djsfk-d02140-data` | SQLite（卷内） |
 | 异次元发卡 | `ycyfk` | `mp-ycyfk-be7ccc` | fk.smile520.top | `mp-ycyfk-be7ccc-data` | MySQL `acg_faka`，表前缀 `acg_`（原站遗留，等于独占该库） |
+| 构建器（无域名） | `djsbuild` | `mp-djsbuild-f8337b` | — | 无 | 只用于从 git 构建镜像，别删 |
 
 默认镜像：`/etc/fk-sites/dj-image` = `localhost/minipaas/dj-faka:20261202`，`/etc/fk-sites/ycy-image` = `localhost/minipaas/ycy-faka:20261202`
 
@@ -247,27 +248,50 @@ done
 
 ---
 
-## 5. 换镜像 / 发新版
+## 5. 发新版（改了代码怎么上线）
+
+服务器上有一个**专用构建器**应用 `djsbuild`（面板里能看到，不绑域名，**别删**）：它从 `gdspns/djs-faka` 的 main 分支构建镜像，产出的镜像给所有 djs 站共用。
+
+### 流程
 
 ```bash
-# 1) 拿到新镜像：面板里让某个 git 应用构建一次，日志里能看到镜像地址
-k3s crictl images | grep mp-
+# 1) 改完代码推到 main（前端在 frontend/，后台在 internal/）
+cd <仓库> && git push origin main
 
-# 2) 打稳定 tag（以后都指向它，各站统一版本）
-k3s ctr -n k8s.io images tag localhost/minipaas/mp-xxx-xxxxxx:<时间戳> \
+# 2) 等构建：djsbuild 每 2 分钟检查一次新提交，自动开构建；也可以手动触发
+#    面板 → djsbuild → 部署；或：
+#    curl -X POST -b "minipaas_session=<令牌>" http://127.0.0.1:9080/api/apps/app_f8337bbf889120bc/deploy
+#    构建约 4-6 分钟（pnpm 装依赖 + 两个前端 vite build + go build）
+
+# 3) 看构建结果和镜像 tag
+k3s crictl images | grep djsbuild          # 最新那个时间戳就是刚构建的
+# 或者看面板 djsbuild 的部署日志，末尾会打印 mp-djsbuild-f8337b:<时间戳>
+
+# 4) 打稳定 tag（避免以后各站指向临时时间戳）
+k3s ctr -n k8s.io images tag localhost/minipaas/mp-djsbuild-f8337b:<时间戳> \
     localhost/minipaas/dj-faka:20261210
 
-# 3) 设为默认，之后新建的站都用它
+# 5) 设为默认 + 逐站升级（保数据保域名，自动重挂数据卷）
 djs-new-site --image localhost/minipaas/dj-faka:20261210
-
-# 4) 逐站升级（保数据保域名，会自动把卷挂回去）
-djs-new-site --upgrade fk3
-djs-new-site --upgrade fk4
+djs-new-site --upgrade djsfk
+djs-new-site --upgrade djs1
 ```
 
-**不要**在面板点「部署」升级，那会冲掉卷挂载。全部升完可以 `k3s crictl rmi` 清掉旧镜像省盘。
+### 建站与发版的关系
 
----
+- 新建站默认用 `/etc/fk-sites/dj-image` 里的镜像，所以先 `--image` 设好再建站，新站直接是新版。
+- 已建好的站不会自动跟随，要 `--upgrade`（或 `--upgrade <站名> <镜像>` 指定）。
+- **不要**在面板给站点点「部署」升级，那会冲掉数据卷挂载（见第 3 节）。
+
+### 构建失败怎么看
+
+面板 → `djsbuild` → 部署日志。常见的两个：
+
+| 现象 | 原因 / 解决 |
+|---|---|
+| `Rollup failed to resolve import "ohash"` | reka-ui 的间接依赖在 pnpm 严格隔离下解析不到，已在 `0fb9e31` 把 ohash 提为 admin/user 的直接依赖修掉 |
+| `pnpm install` 超时 / 网络错误 | 构建机拉 npm 源不稳，重试一次通常就好 |
+| Go 编译报 `undefined:` | 前端改的接口名与后端不一致，改代码后重推 |
 
 ## 6. 备份与恢复
 
