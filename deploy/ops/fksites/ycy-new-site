@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""ycy-new-site —— 用一份镜像批量开异次元发卡（acg-faka）站。
+
+一条命令完成：建镜像模式应用 → 绑域名 → 部署 → 挂数据卷。
+
+数据库两种模式：
+  默认        共用现成的 MySQL（acg_faka 库），每个站用独立表前缀，省内存
+  --bundled   站点自带 MariaDB + Redis（完全隔离，但每站多占 300-400MB 内存）
+
+常用：
+  ycy-new-site <站名> <域名>           新建站点
+  ycy-new-site --list                  列出所有镜像站
+  ycy-new-site --rm <站名> [--purge]   删站（--purge 连数据卷一起删）
+  ycy-new-site --upgrade <站名> [镜像]  换镜像升级（保留数据与域名）
+  ycy-new-site --repair <站名>          重新挂回数据卷（面板点过“部署”后跑）
+  ycy-new-site --image <镜像>          修改默认镜像
+"""
+import json
+import re
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/fksites")
+import common as c
+
+MOUNTS = [{"mountPath": "/app/data", "subPath": ""}]
+
+
+def usage():
+    print(__doc__.strip())
+    sys.exit(0)
+
+
+def shared_db_conf():
+    """从现成的异次元站点里读连接信息，保证新站和它们连同一个库。"""
+    for app in c.apps():
+        rec = c.load_record(app.get("name"))
+        mine = rec.get("product") == "ycy" or "ycy-faka" in (app.get("image") or "")
+        if not mine:
+            continue
+        env = c.secret_env(c.deployment_for(app["name"], app["id"]))
+        if env.get("ACG_DB_HOST"):
+            return {
+                "host": env["ACG_DB_HOST"],
+                "port": env.get("ACG_DB_PORT", "3306"),
+                "database": env.get("ACG_DB_DATABASE", "acg_faka"),
+                "username": env.get("ACG_DB_USERNAME", "minipaas"),
+                "password": env.get("ACG_DB_PASSWORD", ""),
+            }
+    c.die("找不到可参考的异次元站点，无法确定 MySQL 连接信息")
+
+
+def cmd_create(site, domain, opts):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,18}", site):
+        c.die("站名只能用小写字母、数字、短横线（2-19 位）")
+    if domain and not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
+        c.die("域名格式不对: " + domain)
+    if c.find_app(site):
+        c.die("面板里已经有叫 %s 的应用了" % site)
+
+    image = opts.get("image") or c.read_conf("ycy-image")
+    if not image:
+        c.die("没有默认镜像，先执行: ycy-new-site --image <镜像>")
+    port = int(opts.get("port") or 80)
+    size = opts.get("pvc-size") or "2Gi"
+    bundled = bool(opts.get("bundled"))
+    prefix = opts.get("prefix") or ("acg_" + site.replace("-", "_") + "_")
+
+    env = {}
+    if bundled:
+        c.log("数据库模式：容器内自带 MariaDB + Redis（隔离，但吃内存）")
+    else:
+        db = shared_db_conf()
+        env = {
+            "ACG_DB_HOST": db["host"],
+            "ACG_DB_PORT": db["port"],
+            "ACG_DB_DATABASE": db["database"],
+            "ACG_DB_USERNAME": db["username"],
+            "ACG_DB_PASSWORD": db["password"],
+            "ACG_DB_PREFIX": prefix,
+        }
+        c.log("数据库模式：共用 %s，表前缀 %s" % (db["database"], prefix))
+    env["ACG_APP_ID"] = site
+
+    c.log("镜像 %s，端口 %d" % (image, port))
+    app = c.create_app(site, domain, image, port, env)
+    c.log("已建应用 %s（%s）" % (site, app["id"]))
+    if opts.get("no-deploy"):
+        c.log("按参数跳过部署")
+        return
+
+    c.deploy_app(app["id"])
+    deploy = c.deployment_for(site, app["id"])
+    c.kc(["-n", c.NS, "rollout", "status", "deploy/" + deploy, "--timeout=300s"])
+    c.log("已部署 %s" % deploy)
+
+    claim = deploy + "-data"
+    c.ensure_pvc(claim, size)
+    c.patch_mounts(deploy, claim, MOUNTS)
+    c.log("已挂载 %s → /app/data" % claim)
+
+    if bundled:
+        patch = {"spec": {"template": {"spec": {"containers": [{"name": "app", "resources": {"limits": {"memory": "1Gi"}}}]}}}}
+        c.kc(["-n", c.NS, "patch", "deploy", deploy, "--type=strategic", "-p", json.dumps(patch)])
+        c.kc(["-n", c.NS, "rollout", "status", "deploy/" + deploy, "--timeout=300s"])
+
+    c.save_record(site, {
+        "product": "ycy",
+        "id": app["id"],
+        "domain": domain,
+        "image": image,
+        "port": port,
+        "pvc": claim,
+        "pvcSize": size,
+        "dbMode": "bundled" if bundled else "shared",
+        "dbPrefix": prefix,
+        "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    print()
+    print("完成：%s%s" % (site, ("  https://" + domain) if domain else "（未绑域名）"))
+    print("  下一步：打开 https://%s 走安装向导（数据库信息已由环境变量自动填好）" % (domain or "<域名>"))
+    if not bundled:
+        print("  表前缀: %s（共用库，别和其他站撞）" % prefix)
+    print("  数据卷: %s（%s），记录: %s" % (claim, size, c.record_path(site)))
+
+
+def cmd_list(opts):
+    items = []
+    for a in c.apps():
+        if a.get("sourceType") != "image":
+            continue
+        rec = c.load_record(a.get("name"))
+        if rec.get("product") == "ycy" or (not rec and "ycy-faka" in (a.get("image") or "")):
+            items.append(a)
+    if not items:
+        print("还没有镜像站")
+        return
+    print("%-12s %-30s %-9s %s" % ("站名", "域名", "状态", "镜像 / 数据卷"))
+    for app in items:
+        rec = c.load_record(app.get("name"))
+        hosts = [d.get("host", "") for d in (app.get("domains") or [])]
+        domain = (hosts[0] if hosts else "-") + (" +%d" % (len(hosts) - 1) if len(hosts) > 1 else "")
+        print("%-12s %-30s %-9s %s | %s" % (
+            app.get("name"), domain, app.get("status"),
+            (app.get("image") or "").replace("localhost/minipaas/", ""),
+            rec.get("pvc", "-"),
+        ))
+
+
+def cmd_repair(site, opts):
+    """重新挂上数据卷（面板点过“部署”之后挂载会被冲掉，用它补回来）。"""
+    app = c.find_app(site)
+    if not app:
+        c.die("找不到应用 " + site)
+    deploy = c.deployment_for(site, app["id"])
+    rec = c.load_record(site)
+    claim, mounts = c.deploy_claim_and_mounts(deploy)
+    claim = rec.get("pvc") or claim or (deploy + "-data")
+    if not c.kc(["-n", c.NS, "get", "pvc", claim], check=False).strip():
+        c.die("数据卷 %s 不存在" % claim)
+    c.patch_mounts(deploy, claim, mounts or MOUNTS)
+    print("已重新挂载 %s → %s" % (claim, deploy))
+
+
+def cmd_import(site, opts):
+    app = c.find_app(site)
+    if not app:
+        c.die("找不到应用 " + site)
+    deploy = c.deployment_for(site, app["id"])
+    claim, mounts = c.deploy_claim_and_mounts(deploy)
+    env = c.secret_env(deploy)
+    rec = c.load_record(site)
+    rec.update({
+        "product": "ycy",
+        "id": app["id"],
+        "domain": (app.get("domains") or [{}])[0].get("host", ""),
+        "image": app.get("image"),
+        "port": app.get("port"),
+        "pvc": claim,
+        "pvcSize": rec.get("pvcSize") or "2Gi",
+        "dbMode": "shared" if env.get("ACG_DB_HOST") else "bundled",
+        "dbPrefix": env.get("ACG_DB_PREFIX", ""),
+    })
+    c.save_record(site, rec)
+    print("已纳入管理: %s（%s，卷 %s，库 %s）" % (site, deploy, claim or "未挂卷", rec["dbMode"]))
+
+
+def cmd_rm(site, opts):
+    app = c.find_app(site)
+    rec = c.load_record(site)
+    if not app:
+        c.die("找不到应用 " + site)
+    claim = rec.get("pvc") or c.deployment_for(site, app["id"]) + "-data"
+    print("将删除应用 %s（%s）" % (site, app["id"]))
+    print("  域名: %s" % ",".join(d.get("host", "") for d in (app.get("domains") or [])))
+    if opts.get("purge"):
+        print("  数据卷 %s 一并删除（其中的表数据会留在 MySQL 里，需要的话手工清理前缀 %s）" % (claim, rec.get("dbPrefix", "-")))
+    else:
+        print("  数据卷 %s 保留" % claim)
+    if not opts.get("yes"):
+        if input("确认输入站名: ").strip() != site:
+            c.die("已取消")
+    c.delete_app(app["id"], site, purge_pvc=bool(opts.get("purge")), pvc_name=claim)
+    if opts.get("purge"):
+        c.drop_record(site)
+    print("已删除 %s" % site)
+
+
+def cmd_upgrade(site, new_image, opts):
+    app = c.find_app(site)
+    if not app:
+        c.die("找不到应用 " + site)
+    rec = c.load_record(site)
+    image = new_image or rec.get("image") or c.read_conf("ycy-image")
+    deploy = c.deployment_for(site, app["id"])
+    env = c.secret_env(deploy)
+    claim, mounts = c.deploy_claim_and_mounts(deploy)
+    if not claim:
+        c.die("%s 没挂数据卷，先手工确认后再升级" % site)
+    domain = (app.get("domains") or [{}])[0].get("host", "")
+    print("升级 %s → %s" % (site, image))
+    print("  域名 %s，数据卷 %s（保留）" % (domain, claim))
+    if not opts.get("yes"):
+        if input("确认输入站名: ").strip() != site:
+            c.die("已取消")
+    c.delete_app(app["id"], site)
+    c.kc(["-n", c.NS, "wait", "--for=delete", "pod", "-l", "app.kubernetes.io/name=" + deploy, "--timeout=120s"], check=False)
+    new_app = c.create_app(site, domain, image, app.get("port") or 80, env)
+    c.deploy_app(new_app["id"])
+    new_deploy = c.deployment_for(site, new_app["id"])
+    c.kc(["-n", c.NS, "rollout", "status", "deploy/" + new_deploy, "--timeout=300s"])
+    c.patch_mounts(new_deploy, claim, mounts or MOUNTS)
+    rec.update({"id": new_app["id"], "image": image, "domain": domain, "pvc": claim})
+    c.save_record(site, rec)
+    print("已升级 %s → %s（数据保留在 %s）" % (site, image, claim))
+
+
+def parse(argv):
+    opts, pos = {}, []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--help", "-h"):
+            usage()
+        elif arg == "--list":
+            opts["list"] = True
+        elif arg == "--yes":
+            opts["yes"] = True
+        elif arg == "--purge":
+            opts["purge"] = True
+        elif arg == "--bundled":
+            opts["bundled"] = True
+        elif arg == "--no-deploy":
+            opts["no-deploy"] = True
+        elif arg == "--rm":
+            opts["rm"] = argv[i + 1]
+            i += 1
+        elif arg == "--import":
+            opts["import"] = argv[i + 1]
+            i += 1
+        elif arg == "--repair":
+            opts["repair"] = argv[i + 1]
+            i += 1
+        elif arg == "--upgrade":
+            opts["upgrade"] = argv[i + 1]
+            i += 1
+        elif arg.startswith("--"):
+            key = arg[2:]
+            value = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else ""
+            opts[key] = value
+            i += 1
+        else:
+            pos.append(arg)
+        i += 1
+    return opts, pos
+
+
+def main():
+    opts, pos = parse(sys.argv[1:])
+    if opts.get("image") is not None and not pos:
+        c.write_conf("ycy-image", opts["image"])
+        print("默认镜像已设为 " + opts["image"])
+        return
+    if opts.get("list"):
+        return cmd_list(opts)
+    if opts.get("rm"):
+        return cmd_rm(opts["rm"], opts)
+    if opts.get("import"):
+        return cmd_import(opts["import"], opts)
+    if opts.get("repair"):
+        return cmd_repair(opts["repair"], opts)
+    if opts.get("upgrade"):
+        return cmd_upgrade(opts["upgrade"], pos[0] if pos else "", opts)
+    if not pos:
+        usage()
+    if len(pos) < 2:
+        c.die("用法: ycy-new-site <站名> <域名>")
+    cmd_create(pos[0], pos[1], opts)
+
+
+if __name__ == "__main__":
+    main()

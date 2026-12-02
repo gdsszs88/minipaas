@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""把 MiniPaaS 里的一个应用原地改名（数据、域名、环境变量全部保留）。
+
+做法：以「现有镜像」模式按新名字重建一个应用，把旧应用的 Deployment 删掉
+（PVC 保留），再把旧数据卷的内容复制到新应用的卷上，最后挂回去。
+
+用法：
+  fk-rename.py <旧名称> <新名称> [--pvc-size 2Gi] [--yes]
+
+只处理本机 127.0.0.1:9080 上的 MiniPaaS，鉴权用 sessions.json 里最晚过期的会话。
+"""
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+API = "http://127.0.0.1:9080"
+NS = "minipaas-apps"
+SESSIONS = "/var/lib/minipaas/sessions.json"
+
+
+def die(msg):
+    print("错误: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def log(msg):
+    print("· " + msg, flush=True)
+
+
+def api_token():
+    try:
+        data = json.load(open(SESSIONS))
+    except Exception as exc:
+        die("读不到会话文件: %s" % exc)
+    now = datetime.now(timezone.utc)
+    live = []
+    for token, item in data.items():
+        try:
+            exp = datetime.fromisoformat(item["expires"].replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if exp > now:
+            live.append((exp, token))
+    if not live:
+        die("没有有效会话，请先在浏览器登录一次面板（http://127.0.0.1:9080）")
+    live.sort()
+    return live[-1][1]
+
+
+TOKEN = api_token()
+
+
+def api(method, path, body=None, timeout=1800):
+    payload = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        API + path,
+        data=payload,
+        method=method,
+        headers={"Cookie": "minipaas_session=" + TOKEN, "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            return exc.code, json.loads(raw)
+        except Exception:
+            return exc.code, {"raw": raw.decode("utf-8", "replace")[:600]}
+
+
+def kc(args, check=True, timeout=600):
+    proc = subprocess.run(["k3s", "kubectl"] + args, capture_output=True, text=True, timeout=timeout)
+    if check and proc.returncode != 0:
+        die("kubectl %s 失败: %s" % (" ".join(args), (proc.stderr or proc.stdout)[:800]))
+    return proc.stdout
+
+
+def kube_name(value):
+    out = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return out or "app"
+
+
+def id_suffix(app_id):
+    value = app_id.split("_", 1)[-1]
+    return value[:6]
+
+
+def secret_env(deploy):
+    raw = kc(["-n", NS, "get", "secret", deploy + "-env", "-o", "json"], check=False)
+    if not raw.strip():
+        return {}
+    data = (json.loads(raw).get("data") or {})
+    return {k: base64.b64decode(v).decode() for k, v in data.items()}
+
+
+def deploy_pvc_and_mounts(deploy):
+    raw = kc(["-n", NS, "get", "deploy", deploy, "-o", "json"])
+    spec = json.loads(raw)["spec"]["template"]["spec"]
+    claim = None
+    for vol in spec.get("volumes") or []:
+        pvc = vol.get("persistentVolumeClaim")
+        if pvc:
+            claim = pvc["claimName"]
+            break
+    mounts = []
+    for container in spec.get("containers") or []:
+        for mount in container.get("volumeMounts") or []:
+            mounts.append({"mountPath": mount["mountPath"], "subPath": mount.get("subPath", "")})
+    return claim, mounts
+
+
+def wait_pod_completed(pod, timeout=300):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        raw = kc(["-n", NS, "get", "pod", pod, "-o", "json"], check=False)
+        if raw.strip():
+            try:
+                state = json.loads(raw)["status"]
+            except Exception:
+                state = {}
+            phase = state.get("phase")
+            if phase == "Succeeded":
+                return True
+            if phase == "Failed":
+                return False
+        time.sleep(3)
+    return False
+
+
+def main():
+    if len(sys.argv) < 3:
+        die("用法: fk-rename.py <旧名称> <新名称> [--pvc-size 2Gi] [--yes]")
+    old_name, new_name = sys.argv[1], sys.argv[2]
+    pvc_size = "2Gi"
+    assume_yes = "--yes" in sys.argv
+    for i, arg in enumerate(sys.argv):
+        if arg == "--pvc-size" and i + 1 < len(sys.argv):
+            pvc_size = sys.argv[i + 1]
+
+    status, apps = api("GET", "/api/apps")
+    if status != 200:
+        die("读应用列表失败: %s" % apps)
+    old = next((a for a in apps if a.get("name") == old_name), None)
+    if not old:
+        die("找不到应用 " + old_name)
+    if any(a.get("name") == new_name for a in apps):
+        die("应用名 %s 已存在" % new_name)
+    if old.get("sourceType") != "git":
+        log("注意: 旧应用不是 git 模式（%s），仍按现有镜像重建" % old.get("sourceType"))
+
+    old_deploy = "mp-%s-%s" % (kube_name(old_name), id_suffix(old["id"]))
+    old_claim, mounts = deploy_pvc_and_mounts(old_deploy)
+    envs = secret_env(old_deploy)
+    if not envs:
+        die("读不到旧应用的环境变量")
+    log("旧应用 %s / %s，镜像 %s" % (old_name, old_deploy, old.get("image")))
+    log("环境变量 %d 个，数据卷 %s，挂载 %s" % (len(envs), old_claim, json.dumps(mounts, ensure_ascii=False)))
+
+    print("\n即将执行：")
+    print("  1. 新建应用 %s（现有镜像模式，沿用域名 %s）" % (new_name, [d["host"] for d in old.get("domains") or []]))
+    print("  2. 删除旧应用 %s（PVC %s 保留）" % (old_name, old_claim))
+    print("  3. 新建卷并复制数据，挂到新应用上")
+    if not assume_yes:
+        if input("\n确认请输入 yes: ").strip() != "yes":
+            die("已取消")
+
+    # 1. 建新应用（域名、变量、镜像都沿用）
+    body = {
+        "name": new_name,
+        "serverId": old["serverId"],
+        "sourceType": "image",
+        "buildType": "image",
+        "image": old["image"],
+        "port": old.get("port") or 8080,
+        "domains": old.get("domains") or [],
+        "variables": [{"key": k, "value": v} for k, v in envs.items()],
+    }
+    status, created = api("POST", "/api/apps", body)
+    if status not in (200, 201):
+        die("建应用失败: %s" % created)
+    new_id = created["id"]
+    new_deploy = "mp-%s-%s" % (kube_name(new_name), id_suffix(new_id))
+    new_claim = new_deploy + "-data"
+    log("已建应用 %s（%s），工作负载名 %s" % (new_name, new_id, new_deploy))
+
+    # 2. 删旧应用，释放域名与数据卷
+    status, res = api("DELETE", "/api/apps/" + old["id"], {"confirmName": old_name})
+    if status != 200:
+        die("删除旧应用失败: %s" % res)
+    log("已删除旧应用 %s（PVC 保留）" % old_name)
+    kc(["-n", NS, "wait", "--for=delete", "pod", "-l", "app.kubernetes.io/name=" + old_deploy, "--timeout=120s"], check=False)
+
+    # 3. 部署新应用
+    status, res = api("POST", "/api/apps/%s/deploy" % new_id, {})
+    if status != 200:
+        die("部署新应用失败: %s" % json.dumps(res, ensure_ascii=False)[:1200])
+    log("新应用已部署")
+    kc(["-n", NS, "rollout", "status", "deploy/" + new_deploy, "--timeout=240s"])
+
+    # 4. 复制旧卷数据到新卷
+    if old_claim:
+        if kc(["-n", NS, "get", "pvc", new_claim], check=False).strip():
+            die("新卷 %s 已存在，停止以免覆盖" % new_claim)
+        pvc = {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": new_claim, "namespace": NS},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": "local-path",
+                "resources": {"requests": {"storage": pvc_size}},
+            },
+        }
+        proc = subprocess.run(
+            ["k3s", "kubectl", "apply", "-f", "-"],
+            input=json.dumps(pvc), capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            die("建卷失败: " + proc.stderr[:500])
+        log("已建卷 %s (%s)" % (new_claim, pvc_size))
+
+        pod = "copy-" + new_deploy[-6:] + "-" + str(int(time.time()))
+        manifest = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": pod, "namespace": NS, "labels": {"app.kubernetes.io/name": new_deploy}},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{
+                    "name": "copy",
+                    "image": old["image"],
+                    "imagePullPolicy": "IfNotPresent",
+                    "command": ["/bin/sh", "-c", "cp -a /old/. /new/ && sync && echo COPY_DONE"],
+                    "volumeMounts": [
+                        {"name": "old", "mountPath": "/old"},
+                        {"name": "new", "mountPath": "/new"},
+                    ],
+                }],
+                "volumes": [
+                    {"name": "old", "persistentVolumeClaim": {"claimName": old_claim}},
+                    {"name": "new", "persistentVolumeClaim": {"claimName": new_claim}},
+                ],
+            },
+        }
+        proc = subprocess.run(
+            ["k3s", "kubectl", "apply", "-f", "-"],
+            input=json.dumps(manifest), capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            die("复制 Pod 创建失败: " + proc.stderr[:500])
+        log("复制数据中 …")
+        if not wait_pod_completed(pod):
+            print(kc(["-n", NS, "logs", pod], check=False))
+            die("数据复制失败，旧卷 %s 仍然完好" % old_claim)
+        log(kc(["-n", NS, "logs", pod], check=False).strip() or "复制完成")
+        kc(["-n", NS, "delete", "pod", pod, "--ignore-not-found"])
+
+        # 5. 挂卷到新应用
+        patch = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "volumes": [{"name": "app-data", "persistentVolumeClaim": {"claimName": new_claim}}],
+                        "containers": [{
+                            "name": "app",
+                            "volumeMounts": [
+                                {"name": "app-data", "mountPath": m["mountPath"], **({"subPath": m["subPath"]} if m.get("subPath") else {})}
+                                for m in mounts
+                            ],
+                        }],
+                    }
+                }
+            }
+        }
+        proc = subprocess.run(
+            ["k3s", "kubectl", "-n", NS, "patch", "deploy", new_deploy, "--type=strategic", "-p", json.dumps(patch)],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            die("挂载数据卷失败: " + proc.stderr[:500])
+        kc(["-n", NS, "rollout", "status", "deploy/" + new_deploy, "--timeout=240s"])
+        log("已挂载 %s 到新应用" % new_claim)
+
+    print("\n完成。新应用 %s（%s）已运行，旧卷 %s 保留作备份。" % (new_name, new_id, old_claim))
+    for domain in old.get("domains") or []:
+        print("  域名: https://%s" % domain["host"])
+
+
+if __name__ == "__main__":
+    main()

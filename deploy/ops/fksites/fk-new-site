@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""fk-new-site —— 用一份镜像批量开 dujiao-next（发卡）站。
+
+一条命令完成：建镜像模式应用 → 绑域名 → 部署 → 挂数据卷（db/uploads/logs）。
+
+常用：
+  fk-new-site <站名> <域名>          新建站点
+  fk-new-site --list                 列出所有镜像站
+  fk-new-site --rm <站名> [--purge]  删站（--purge 连数据卷一起删）
+  fk-new-site --upgrade <站名> [镜像] 换镜像升级（保留数据与域名）
+  fk-new-site --repair <站名>         重新挂回数据卷（面板点过“部署”后跑）
+  fk-new-site --image <镜像>         修改默认镜像（之后新建都用它）
+"""
+import json
+import os
+import re
+import secrets
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/fksites")
+import common as c
+
+REDIS_CONF = "dj-redis.json"
+DEFAULT_REDIS_HOST = "fk1-redis"
+DEFAULT_REDIS_PORT = "6379"
+MOUNTS = [
+    {"mountPath": "/app/db", "subPath": "db"},
+    {"mountPath": "/app/uploads", "subPath": "uploads"},
+    {"mountPath": "/app/logs", "subPath": "logs"},
+]
+
+
+def usage():
+    print(__doc__.strip())
+    sys.exit(0)
+
+
+def redis_state():
+    path = os.path.join(c.CONF_DIR, REDIS_CONF)
+    if os.path.exists(path):
+        return json.load(open(path))
+    state = {"next": 2, "sites": {}}
+    with open(path, "w") as fh:
+        json.dump(state, fh, indent=1)
+    return state
+
+
+def save_redis_state(state):
+    with open(os.path.join(c.CONF_DIR, REDIS_CONF), "w") as fh:
+        json.dump(state, fh, indent=1)
+
+
+def alloc_redis_db(site):
+    state = redis_state()
+    if site in state["sites"]:
+        return state["sites"][site]
+    used = {n for pair in state["sites"].values() for n in pair}
+    for start in range(2, 15, 2):
+        if start not in used and start + 1 not in used:
+            state["sites"][site] = [start, start + 1]
+            save_redis_state(state)
+            return state["sites"][site]
+    c.die("共享 redis 的库号用完了。可以给这台 redis 加库数，或用 --redis-host 指定另一台")
+
+
+def build_env(site, redis_host, redis_port, redis_db, queue_db, admin_user, admin_pass):
+    return {
+        "APP_SECRET_KEY": secrets.token_urlsafe(36),
+        "JWT_SECRET": secrets.token_urlsafe(36),
+        "USER_JWT_SECRET": secrets.token_urlsafe(36),
+        "BOOTSTRAP_DEFAULT_ADMIN_USERNAME": admin_user,
+        "BOOTSTRAP_DEFAULT_ADMIN_PASSWORD": admin_pass,
+        "REDIS_HOST": redis_host,
+        "REDIS_PORT": redis_port,
+        "REDIS_DB": str(redis_db),
+        "REDIS_PREFIX": site,
+        "QUEUE_HOST": redis_host,
+        "QUEUE_PORT": redis_port,
+        "QUEUE_DB": str(queue_db),
+    }
+
+
+def cmd_create(site, domain, opts):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,20}", site):
+        c.die("站名只能用小写字母、数字、短横线（2-21 位）")
+    if domain and not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
+        c.die("域名格式不对: " + domain)
+    if c.find_app(site):
+        c.die("面板里已经有叫 %s 的应用了" % site)
+
+    image = opts.get("image") or c.read_conf("dj-image")
+    if not image:
+        c.die("没有默认镜像，先执行: fk-new-site --image <镜像>")
+    port = int(opts.get("port") or 8080)
+    size = opts.get("pvc-size") or "2Gi"
+    redis_host = opts.get("redis-host") or DEFAULT_REDIS_HOST
+    redis_port = opts.get("redis-port") or DEFAULT_REDIS_PORT
+    db, qdb = alloc_redis_db(site)
+    if opts.get("redis-db"):
+        db, qdb = int(opts["redis-db"]), int(opts["redis-db"]) + 1
+    admin_user = opts.get("admin-user") or "admin"
+    admin_pass = opts.get("admin-pass") or ("Fk" + secrets.token_urlsafe(9))
+
+    env = build_env(site, redis_host, redis_port, db, qdb, admin_user, admin_pass)
+    c.log("镜像 %s，端口 %d，redis %s db %d/%d" % (image, port, redis_host, db, qdb))
+
+    app = c.create_app(site, domain, image, port, env)
+    c.log("已建应用 %s（%s）" % (site, app["id"]))
+    if opts.get("no-deploy"):
+        c.log("按参数跳过部署")
+        return
+
+    c.deploy_app(app["id"])
+    deploy = c.deployment_for(site, app["id"])
+    c.kc(["-n", c.NS, "rollout", "status", "deploy/" + deploy, "--timeout=240s"])
+    c.log("已部署 %s" % deploy)
+
+    claim = deploy + "-data"
+    c.ensure_pvc(claim, size)
+    c.run_job(
+        "prep-" + c.id_suffix(app["id"]),
+        image,
+        "mkdir -p /data/db /data/uploads /data/logs && echo PREP_OK",
+        [{"name": "app-data", "mountPath": "/data", "claim": claim}],
+    )
+    c.patch_mounts(deploy, claim, MOUNTS)
+    c.log("已挂载 %s → /app/db /app/uploads /app/logs" % claim)
+
+    c.save_record(site, {
+        "product": "dj",
+        "id": app["id"],
+        "domain": domain,
+        "image": image,
+        "port": port,
+        "pvc": claim,
+        "pvcSize": size,
+        "adminUser": admin_user,
+        "adminPass": admin_pass,
+        "redis": {"host": redis_host, "port": redis_port, "db": db, "queueDb": qdb},
+        "createdAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    print()
+    print("完成：%s%s" % (site, ("  https://" + domain) if domain else "（未绑域名）"))
+    print("  后台: https://%s/admin/  账号 %s  密码 %s" % (domain or "<域名>", admin_user, admin_pass))
+    print("  数据卷: %s（%s），记录: %s" % (claim, size, c.record_path(site)))
+
+
+def cmd_list(opts):
+    items = []
+    for a in c.apps():
+        if a.get("sourceType") != "image":
+            continue
+        rec = c.load_record(a.get("name"))
+        if rec.get("product") == "dj" or (not rec and "dj-faka" in (a.get("image") or "")):
+            items.append(a)
+    if not items:
+        print("还没有镜像站")
+        return
+    print("%-12s %-30s %-9s %s" % ("站名", "域名", "状态", "镜像 / 数据卷"))
+    for app in items:
+        rec = c.load_record(app.get("name"))
+        hosts = [d.get("host", "") for d in (app.get("domains") or [])]
+        domain = (hosts[0] if hosts else "-") + (" +%d" % (len(hosts) - 1) if len(hosts) > 1 else "")
+        print("%-12s %-30s %-9s %s | %s" % (
+            app.get("name"), domain, app.get("status"),
+            (app.get("image") or "").replace("localhost/minipaas/", ""),
+            rec.get("pvc", "-"),
+        ))
+
+
+def cmd_repair(site, opts):
+    """重新挂上数据卷（面板点过“部署”之后挂载会被冲掉，用它补回来）。"""
+    app = c.find_app(site)
+    if not app:
+        c.die("找不到应用 " + site)
+    deploy = c.deployment_for(site, app["id"])
+    rec = c.load_record(site)
+    claim, mounts = c.deploy_claim_and_mounts(deploy)
+    claim = rec.get("pvc") or claim or (deploy + "-data")
+    if not c.kc(["-n", c.NS, "get", "pvc", claim], check=False).strip():
+        c.die("数据卷 %s 不存在" % claim)
+    c.patch_mounts(deploy, claim, mounts or MOUNTS)
+    print("已重新挂载 %s → %s" % (claim, deploy))
+
+
+def cmd_import(site, opts):
+    app = c.find_app(site)
+    if not app:
+        c.die("找不到应用 " + site)
+    deploy = c.deployment_for(site, app["id"])
+    claim, mounts = c.deploy_claim_and_mounts(deploy)
+    rec = c.load_record(site)
+    rec.update({
+        "product": "dj",
+        "id": app["id"],
+        "domain": (app.get("domains") or [{}])[0].get("host", ""),
+        "image": app.get("image"),
+        "port": app.get("port"),
+        "pvc": claim,
+        "pvcSize": rec.get("pvcSize") or "2Gi",
+    })
+    c.save_record(site, rec)
+    print("已纳入管理: %s（%s，卷 %s）" % (site, deploy, claim or "未挂卷"))
+
+
+def cmd_rm(site, opts):
+    app = c.find_app(site)
+    rec = c.load_record(site)
+    if not app:
+        if rec.get("pvc"):
+            c.log("面板里没有 %s，但记录里有卷 %s" % (site, rec["pvc"]))
+            if opts.get("purge"):
+                c.kc(["-n", c.NS, "delete", "pvc", rec["pvc"], "--ignore-not-found"])
+                c.drop_record(site)
+                c.log("已删除数据卷与记录")
+            return
+        c.die("找不到应用 " + site)
+    claim = rec.get("pvc") or c.deployment_for(site, app["id"]) + "-data"
+    print("将删除应用 %s（%s）" % (site, app["id"]))
+    print("  域名: %s" % ",".join(d.get("host", "") for d in (app.get("domains") or [])))
+    if opts.get("purge"):
+        print("  数据卷 %s 也会一起删除（数据不可恢复）" % claim)
+    else:
+        print("  数据卷 %s 保留" % claim)
+    if not opts.get("yes"):
+        if input("确认输入站名: ").strip() != site:
+            c.die("已取消")
+    c.delete_app(app["id"], site, purge_pvc=bool(opts.get("purge")), pvc_name=claim)
+    if opts.get("purge"):
+        c.drop_record(site)
+        state = redis_state()
+        state["sites"].pop(site, None)
+        save_redis_state(state)
+    print("已删除 %s" % site)
+
+
+def cmd_upgrade(site, new_image, opts):
+    app = c.find_app(site)
+    if not app:
+        c.die("找不到应用 " + site)
+    rec = c.load_record(site)
+    image = new_image or rec.get("image") or c.read_conf("dj-image")
+    if not image:
+        c.die("没有可用镜像")
+    deploy = c.deployment_for(site, app["id"])
+    env = c.secret_env(deploy)
+    if not env:
+        c.die("读不到 %s 的环境变量" % site)
+    claim, mounts = c.deploy_claim_and_mounts(deploy)
+    if not claim:
+        c.die("%s 没挂数据卷，先手工确认后再升级" % site)
+    domain = (app.get("domains") or [{}])[0].get("host", "")
+    print("升级 %s → %s" % (site, image))
+    print("  域名 %s，数据卷 %s（保留）" % (domain, claim))
+    if not opts.get("yes"):
+        if input("确认输入站名: ").strip() != site:
+            c.die("已取消")
+
+    c.delete_app(app["id"], site)
+    kc_wait = ["-n", c.NS, "wait", "--for=delete", "pod", "-l", "app.kubernetes.io/name=" + deploy, "--timeout=120s"]
+    c.kc(kc_wait, check=False)
+    new_app = c.create_app(site, domain, image, app.get("port") or 8080, env)
+    c.deploy_app(new_app["id"])
+    new_deploy = c.deployment_for(site, new_app["id"])
+    c.kc(["-n", c.NS, "rollout", "status", "deploy/" + new_deploy, "--timeout=240s"])
+    c.patch_mounts(new_deploy, claim, mounts or MOUNTS)
+    rec.update({"id": new_app["id"], "image": image, "domain": domain, "pvc": claim})
+    c.save_record(site, rec)
+    print("已升级 %s → %s（数据保留在 %s）" % (site, image, claim))
+
+
+def parse(argv):
+    opts, pos = {}, []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--help", "-h"):
+            usage()
+        elif arg == "--list":
+            opts["list"] = True
+        elif arg == "--yes":
+            opts["yes"] = True
+        elif arg == "--purge":
+            opts["purge"] = True
+        elif arg == "--no-deploy":
+            opts["no-deploy"] = True
+        elif arg == "--rm":
+            opts["rm"] = argv[i + 1]
+            i += 1
+        elif arg == "--import":
+            opts["import"] = argv[i + 1]
+            i += 1
+        elif arg == "--repair":
+            opts["repair"] = argv[i + 1]
+            i += 1
+        elif arg == "--upgrade":
+            opts["upgrade"] = argv[i + 1]
+            i += 1
+        elif arg.startswith("--"):
+            key = arg[2:]
+            value = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else ""
+            opts[key] = value
+            i += 1
+        else:
+            pos.append(arg)
+        i += 1
+    return opts, pos
+
+
+def main():
+    opts, pos = parse(sys.argv[1:])
+    if opts.get("image") is not None and not pos:
+        c.write_conf("dj-image", opts["image"])
+        print("默认镜像已设为 " + opts["image"])
+        return
+    if opts.get("list"):
+        return cmd_list(opts)
+    if opts.get("rm"):
+        return cmd_rm(opts["rm"], opts)
+    if opts.get("import"):
+        return cmd_import(opts["import"], opts)
+    if opts.get("repair"):
+        return cmd_repair(opts["repair"], opts)
+    if opts.get("upgrade"):
+        return cmd_upgrade(opts["upgrade"], pos[0] if pos else "", opts)
+    if not pos:
+        usage()
+    if len(pos) < 2:
+        c.die("用法: fk-new-site <站名> <域名>")
+    cmd_create(pos[0], pos[1], opts)
+
+
+if __name__ == "__main__":
+    main()
