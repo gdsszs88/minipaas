@@ -81,6 +81,18 @@ for s in independent-backup backup-status deploy-all-sites independent-k3s-firew
 done
 [ -f "$SRC/system/minipaas-panel-injector.py" ] && install -m 755 "$SRC/system/minipaas-panel-injector.py" /usr/local/sbin/
 [ -f "$SRC/system/ensure-ops-route.py" ] && cp -a "$SRC/system/ensure-ops-route.py" /root/minipaas-install/ 2>/dev/null
+# 一发多站工具链：建站脚本 + 公共库 + 站点登记表（含每站应用 id、数据卷名、后台密码）
+for s in djs-new-site ycy-new-site; do
+  [ -f "$SRC/system/$s" ] && install -m 755 "$SRC/system/$s" /usr/local/bin/
+done
+if [ -f "$SRC/system/fksites-lib/common.py" ]; then
+  install -d /usr/local/lib/fksites
+  install -m 644 "$SRC/system/fksites-lib/common.py" /usr/local/lib/fksites/
+fi
+if [ -d "$SRC/system/fk-sites" ]; then
+  cp -a "$SRC/system/fk-sites" /etc/
+  chmod 700 /etc/fk-sites/sites 2>/dev/null || true
+fi
 systemctl daemon-reload
 mark files
 
