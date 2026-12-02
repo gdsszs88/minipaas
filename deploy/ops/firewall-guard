@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# ufw 状态被外部脚本改写时会丢 loopback 放行，导致 k3s 内部 6444 端口不通。
+# 这里每分钟兜一次底，幂等，不依赖 ufw 自身状态。
+set -uo pipefail
+iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i lo -j ACCEPT
+for p in 46312 2096; do
+  iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || iptables -I INPUT 2 -p tcp --dport "$p" -j ACCEPT
+done

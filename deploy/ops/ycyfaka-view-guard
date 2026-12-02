@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# 发卡站后台界面定制的回填守护。
+# 改动写在容器镜像层里（/var/www/html 不在 PVC 上），Pod 重建就会还原成原版。
+# 这里每 5 分钟幂等检查一次：Header.html 里还有 menu-update（版本角标）就说明被打回原版，
+# 用宿主机 /root/ycyfaka-overrides/override.tgz 覆盖回去。
+set -uo pipefail
+NS=minipaas-apps
+OV=/root/ycyfaka-overrides/override.tgz
+LOG=/var/log/ycyfaka-view-guard.log
+[ -f "$OV" ] || exit 0
+POD=$(kubectl get pods -n "$NS" -l app.kubernetes.io/name=mp-app-561cfa \
+      -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+[ -n "${POD:-}" ] || exit 0
+STATE=$(kubectl get pod -n "$NS" "$POD" -o jsonpath='{.status.phase}' 2>/dev/null)
+[ "$STATE" = "Running" ] || exit 0
+if kubectl exec -n "$NS" "$POD" -- grep -q 'menu-update' /var/www/html/app/View/Admin/Header.html 2>/dev/null; then
+  if kubectl cp "$OV" "$NS/$POD:/tmp/ycfk-override.tgz" >/dev/null 2>&1 \
+     && kubectl exec -n "$NS" "$POD" -- tar -xzf /tmp/ycfk-override.tgz -C /var/www/html >/dev/null 2>&1; then
+    echo "$(date -u '+%F %T') 已回填界面定制 -> $POD" >> "$LOG"
+  else
+    echo "$(date -u '+%F %T') 回填失败 -> $POD" >> "$LOG"
+  fi
+fi

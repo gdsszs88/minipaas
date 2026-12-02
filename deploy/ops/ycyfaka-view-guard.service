@@ -1,0 +1,7 @@
+[Unit]
+Description=Reapply ycyfaka admin UI customization after pod rebuild
+After=k3s.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ycyfaka-view-guard

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run ycyfaka-view-guard every 5 minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=300s
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

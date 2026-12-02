@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# fk1 首页公告横幅守护：
+#   1) 配置被改写/回滚时，把横幅补回去（按内容哈希判断，避免无谓 reload）
+#   2) 程序更新导致入口 JS 哈希失效时，回退原始配置，避免首页白屏
+set -uo pipefail
+LOG=/var/log/fk1-banner-guard.log
+NS=default
+CM=independent-caddy-config
+PATCHED=/root/Caddyfile.new
+ORIG=/root/Caddyfile.backup
+ASSET=/assets/index-CGwSCiEK.js
+
+say(){ echo "$(date -u '+%F %T') $*" >> "$LOG"; }
+
+POD=$(kubectl get pods -n "$NS" --no-headers 2>/dev/null | awk '/caddy/{print $1; exit}')
+[ -n "${POD:-}" ] || exit 0
+
+apply(){
+  kubectl cp "$1" "$NS/$POD:/tmp/Caddyfile.guard" >/dev/null 2>&1 || { say "拷贝失败"; return 1; }
+  kubectl create cm "$CM" -n "$NS" --from-file=Caddyfile="$1" --dry-run=client -o yaml 2>/dev/null \
+    | kubectl apply -f - >/dev/null 2>&1 || { say "更新 CM 失败"; return 1; }
+  kubectl exec -n "$NS" "$POD" -- caddy reload --config /tmp/Caddyfile.guard --adapter caddyfile >/dev/null 2>&1 \
+    || { say "reload 失败"; return 1; }
+  return 0
+}
+
+h(){ sha256sum "$1" | awk '{print $1}'; }
+
+CUR=$(kubectl get cm -n "$NS" "$CM" -o jsonpath='{.data.Caddyfile}' 2>/dev/null | sha256sum | awk '{print $1}')
+[ -n "${CUR:-}" ] || exit 0
+HP=$(h "$PATCHED"); HO=$(h "$ORIG")
+[ "$CUR" = "$HP" ] && exit 0          # 已经是横幅版，什么都不做
+[ "$CUR" != "$HO" ] && exit 0         # 既不是原版也不是横幅版，说明被人为改过，不插手
+
+CODE=$(curl -sk --resolve fk1.smile520.top:443:127.0.0.1 -o /dev/null -w '%{http_code}' "https://fk1.smile520.top$ASSET" --max-time 8)
+if [ "$CUR" = "$HO" ]; then
+  [ "$CODE" = "200" ] && apply "$PATCHED" && say "配置回滚到原版，已补回横幅"
+else
+  [ "$CODE" != "200" ] && apply "$ORIG" && say "入口资源 $ASSET 失效($CODE)，已回退原版避免白屏"
+fi

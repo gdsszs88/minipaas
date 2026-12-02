@@ -1,0 +1,7 @@
+[Unit]
+Description=Keep fk1 homepage banner patch healthy
+After=k3s.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fk1-banner-guard

@@ -1,0 +1,9 @@
+[Unit]
+Description=Independent Kubernetes and PostgreSQL backup
+After=k3s.service
+Requires=k3s.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/independent-backup
+

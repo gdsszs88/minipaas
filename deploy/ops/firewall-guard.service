@@ -1,0 +1,11 @@
+[Unit]
+Description=Guard loopback and x-ui panel ports
+After=network-online.target ufw.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/firewall-guard
+
+[Install]
+WantedBy=multi-user.target

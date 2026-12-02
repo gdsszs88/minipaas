@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+backup_root=/root/independent-backups
+retention_count=1
+
+# --- 清理 /tmp 里「为下载而临时打的包」----------------------------------------
+# pull.ps1 每拉一次就在 /tmp 生成一个 <stamp>.tar（1.2GB），正常流程下载完会自己删。
+# 但下载中断（代理掉线 / 关电脑 / 进程被杀）时那句 rm 不会执行，残留会一直占盘。
+# 这里兜一个底：超过 2 小时的临时 tar 视为孤儿，直接清掉；2 小时内不动，避免正在传输时被删。
+cleanup_stale_download_tars() {
+  local f n=0 freed=0 sz
+  for f in /tmp/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.tar; do
+    [ -f "$f" ] || continue
+    [ -n "$(find "$f" -maxdepth 0 -mmin +120 2>/dev/null)" ] || continue
+    sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
+    if rm -f "$f"; then
+      n=$((n + 1)); freed=$((freed + sz))
+    fi
+  done
+  if [ "$n" -gt 0 ]; then
+    echo "[tmp-cleanup] removed $n stale download tar(s), freed $((freed / 1024 / 1024)) MB" >&2
+    logger -t backup-tmp-cleanup "removed $n stale /tmp download tar(s), freed $((freed / 1024 / 1024)) MB" 2>/dev/null || true
+  fi
+}
+
+cleanup_old_backups() {
+  local candidate expired_name expired_path
+  local -a expired_backups
+
+  mapfile -t expired_backups < <(
+    while IFS= read -r -d '' candidate; do
+      [ -f "$candidate/SHA256SUMS" ] && basename "$candidate"
+    done < <(find "$backup_root" -mindepth 1 -maxdepth 1 -type d \
+      -regextype posix-extended \
+      -regex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}' \
+      -print0) \
+    | sort -r \
+    | tail -n "+$((retention_count + 1))"
+  )
+
+  for expired_name in "${expired_backups[@]}"; do
+    expired_path="$backup_root/$expired_name"
+    case "$expired_path" in
+      "$backup_root"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9])
+        echo "Removing expired VPS backup: $expired_path"
+        rm -rf -- "$expired_path"
+        ;;
+    esac
+  done
+}
+
+cleanup_incomplete_backups() {
+  local incomplete_path
+
+  while IFS= read -r -d '' incomplete_path; do
+    [ -f "$incomplete_path/SHA256SUMS" ] && continue
+    echo "Removing incomplete VPS backup: $incomplete_path"
+    rm -rf -- "$incomplete_path"
+  done < <(find "$backup_root" -mindepth 1 -maxdepth 1 -type d \
+    -regextype posix-extended \
+    -regex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}' \
+    -mmin +60 -print0)
+}
+
+cleanup_stale_download_tars
+
+if [ "${1:-}" = "--cleanup-only" ]; then
+  cleanup_incomplete_backups
+  cleanup_old_backups
+  exit 0
+fi
+
+# 清理 MiniPaaS 遗留的旧镜像 tag。
+#
+# MiniPaaS（buildah）每部署一次就新建一个 tag（形如 mp-jiexi520-c7f636:1794300310，
+# 后缀是构建时间戳），旧 tag 从不删除。一天改十几轮就会堆十几个 700MB 的镜像，
+# 既吃磁盘也让备份虚胖（2026-11-10 之前备份脚本正是把这些 tag 全打包 → 单份 11GB）。
+# 规则：按仓库分组，保留「被 Pod/Deployment 引用」的 + 最新一个（回滚用），删除其余；
+# 1 小时内新建的不动，避免打断正在进行的部署；非时间戳命名的 tag 一律不动。
+prune_unused_image_tags() {
+  local dry="${IMAGE_PRUNE_DRY_RUN:-0}"
+  local repo tag ref newest now_ts removed=0
+  local -a in_use_refs=() tags=() repos=()
+
+  [ "$dry" = "1" ] && echo "[prune] DRY-RUN, nothing will be deleted"
+
+  mapfile -t in_use_refs < <(
+    {
+      kubectl get pods -A -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{range .spec.initContainers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true
+      kubectl get deployments -A -o jsonpath='{range .items[*]}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true
+    } | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep '^localhost/minipaas/' | sort -u || true
+  )
+
+  # 拿不到在用镜像清单时不敢删，否则可能把唯一可用的镜像删掉
+  if [ "${#in_use_refs[@]}" -eq 0 ]; then
+    echo "[prune] no in-use image detected, skip tag cleanup" >&2
+    return 0
+  fi
+
+  now_ts=$(date +%s)
+
+  mapfile -t repos < <(k3s ctr -n k8s.io images list -q 2>/dev/null | grep '^localhost/minipaas/' | sed 's/:[^:]*$//' | sort -u || true)
+
+  for repo in "${repos[@]}"; do
+    mapfile -t tags < <(k3s ctr -n k8s.io images list -q 2>/dev/null | grep -F "${repo}:" | sed "s#^${repo}:##" | sort -n || true)
+    [ "${#tags[@]}" -gt 0 ] || continue
+    newest="${tags[-1]}"
+
+    for tag in "${tags[@]}"; do
+      [ "$tag" = "$newest" ] && continue
+      ref="${repo}:${tag}"
+      printf '%s\n' "${in_use_refs[@]}" | grep -Fxq "$ref" && continue
+      if [[ "$tag" =~ ^[0-9]+$ ]]; then
+        # 1 小时内构建的 tag 可能正在部署，跳过
+        [ $((now_ts - tag)) -lt 3600 ] && continue
+      else
+        continue
+      fi
+
+      if [ "$dry" = "1" ]; then
+        echo "[prune] would remove $ref"
+      elif k3s ctr -n k8s.io images rm "$ref" >/dev/null 2>&1; then
+        echo "Removed unused image tag: $ref"
+        removed=$((removed + 1))
+      else
+        echo "Failed to remove image tag: $ref" >&2
+      fi
+    done
+  done
+
+  [ "$dry" = "1" ] || echo "[prune] removed ${removed} unused tag(s)"
+}
+
+prune_dangling_images() {
+  local dry="${IMAGE_PRUNE_DRY_RUN:-0}"
+  local id used created ts now_ts removed=0
+  [ "$dry" = "1" ] && echo "[dangling] DRY-RUN, nothing will be deleted"
+
+  used=$(kubectl get pods -A -o jsonpath='{range .items[*]}{.status.containerStatuses[*].imageID}{"\n"}{end}' 2>/dev/null \
+    | sed 's#.*@##; s#^sha256:##' | sort -u || true)
+  if [ -z "$used" ]; then
+    echo "[dangling] no running image ID detected, skip" >&2
+    return 0
+  fi
+  now_ts=$(date +%s)
+  while read -r id; do
+    [ -n "$id" ] || continue
+    printf '%s\n' "$used" | grep -q "^${id}" && continue
+    created=$(k3s crictl inspecti "$id" 2>/dev/null | python3 -c '
+import sys,json
+try:
+    d=json.load(sys.stdin)
+    print(d.get("info",{}).get("imageSpec",{}).get("config",{}).get("created",""))
+except Exception:
+    pass
+' 2>/dev/null || true)
+    if [ -n "$created" ]; then
+      ts=$(date -d "$created" +%s 2>/dev/null || echo 0)
+      # 24 小时内创建的不动，避免打断刚完成的部署
+      [ $((now_ts - ts)) -lt 86400 ] && continue
+    fi
+    if [ "$dry" = "1" ]; then
+      echo "[dangling] would remove $id"
+    elif k3s crictl rmi "$id" >/dev/null 2>&1; then
+      echo "Removed dangling image: $id"
+      removed=$((removed + 1))
+    else
+      echo "Failed to remove dangling image: $id" >&2
+    fi
+  done < <(k3s crictl images 2>/dev/null | awk '$1=="<none>"{print $3}')
+  [ "$dry" = "1" ] || echo "[dangling] removed ${removed} unused image(s)"
+}
+
+prune_buildah_cache() {
+  local dry="${IMAGE_PRUNE_DRY_RUN:-0}"
+  # 每周日清理一次构建缓存；强制时用 BUILDAH_PRUNE_FORCE=1
+  if [ "${BUILDAH_PRUNE_FORCE:-0}" != "1" ] && [ "$(date +%u)" != "7" ]; then
+    return 0
+  fi
+  if [ "$dry" = "1" ]; then
+    echo "[buildah] DRY-RUN: would prune build cache"
+    return 0
+  fi
+  echo "[buildah] pruning build cache"
+  buildah prune -a -f >/dev/null 2>&1 || echo "[buildah] prune failed" >&2
+}
+
+if [ "${1:-}" = "--prune-images-only" ]; then
+  prune_unused_image_tags
+  prune_dangling_images
+  prune_buildah_cache
+  exit 0
+fi
+
+# 预检磁盘：空间不足时先删最旧的备份，避免备份写到一半把磁盘写满
+# （备份文件本身和 containerd 镜像共享这块 63GB 盘，写满会让 k3s 驱逐 Pod）
+free_mb=$(df -Pm "$backup_root" 2>/dev/null | awk 'NR==2{print $4}')
+if [ "${free_mb:-0}" -lt 6144 ]; then
+  echo "Low disk space (${free_mb}MB free), removing oldest backups to make room"
+  while IFS= read -r old_dir; do
+    [ -n "$old_dir" ] || break
+    [ "$old_dir" = "$(readlink -f "$backup_root/latest" 2>/dev/null)" ] && continue
+    echo "Removing old VPS backup for space: $old_dir"
+    rm -rf -- "$old_dir"
+    free_mb=$(df -Pm "$backup_root" 2>/dev/null | awk 'NR==2{print $4}')
+    [ "${free_mb:-0}" -ge 8192 ] && break
+  done < <(
+    find "$backup_root" -mindepth 1 -maxdepth 1 -type d \
+      -regextype posix-extended \
+      -regex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}' \
+      -print | sort | head -n -1
+  )
+fi
+
+# 备份前先清掉历史镜像 tag 和悬空镜像：让磁盘和备份都不再随部署次数膨胀
+prune_unused_image_tags
+prune_dangling_images
+prune_buildah_cache
+
+stamp=$(date +%F_%H-%M-%S)
+target="$backup_root/$stamp"
+
+umask 077
+mkdir -p "$target/databases" "$target/manifests" "$target/system" "$target/images"
+trap 'rm -rf -- "$target"' ERR
+
+kubectl get namespace,deployment,statefulset,daemonset,service,ingress,pvc,pv,configmap,secret -A -o yaml \
+  > "$target/manifests/cluster-resources.yaml"
+
+while IFS='|' read -r namespace pod; do
+  [ -n "$namespace" ] || continue
+  kubectl exec -n "$namespace" "$pod" -- sh -lc \
+    'exec pg_dumpall -U "${POSTGRES_USER:-postgres}"' \
+    > "$target/databases/${namespace}-${pod}-postgres.sql"
+done < <(
+  kubectl get pods -A \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"|"}{range .spec.containers[*]}{.image}{","}{end}{"\n"}{end}' \
+  | awk -F'|' '$3 ~ /(^|\/)postgres:/ { print $1 "|" $2 }'
+)
+
+while IFS='|' read -r namespace pod; do
+  [ -n "$namespace" ] || continue
+  kubectl exec -n "$namespace" "$pod" -- sh -lc \
+    'exec mysqldump --single-transaction --no-tablespaces -u"${MYSQL_USER:-root}" -p"${MYSQL_PASSWORD:-$MYSQL_ROOT_PASSWORD}" "${MYSQL_DATABASE}"' \
+    > "$target/databases/${namespace}-${pod}-mysql.sql"
+done < <(
+  kubectl get pods -A \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"|"}{range .spec.containers[*]}{.image}{","}{end}{"\n"}{end}' \
+  | awk -F'|' '$3 ~ /(^|\/)mysql:/ { print $1 "|" $2 }'
+)
+
+while IFS='|' read -r namespace pod; do
+  [ -n "$namespace" ] || continue
+  kubectl exec -n "$namespace" "$pod" -- sh -lc \
+    'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning SAVE >/dev/null'
+  kubectl cp "$namespace/$pod:/data/dump.rdb" \
+    "$target/databases/${namespace}-${pod}-redis.rdb"
+done < <(
+  kubectl get pods -A \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"|"}{range .spec.containers[*]}{.image}{","}{end}{"\n"}{end}' \
+  | awk -F'|' '$3 ~ /(^|\/)redis:/ { print $1 "|" $2 }'
+)
+
+if [ -d /var/lib/minipaas ] && [ -f /var/lib/minipaas/master.key ]; then
+  tar_status=0
+  tar -czf "$target/system/minipaas-control-plane.tar.gz" \
+    /var/lib/minipaas \
+    /etc/minipaas \
+    /opt/minipaas/minipaas \
+    /etc/systemd/system/minipaas.service || tar_status=$?
+  # GNU tar returns 1 when a live state file changes while being read. The
+  # archive remains usable; only fatal tar errors (2+) should abort backup.
+  [ "$tar_status" -le 1 ] || exit "$tar_status"
+fi
+
+# 持久卷里的实际文件：SQLite（独角数卡 dujiao.db）、站点 uploads、程序 config/pay/secrets。
+# 各数据库目录也在其中，属冗余兜底；恢复时以 databases/*.sql 为准。
+if [ -d /var/lib/rancher/k3s/storage ]; then
+  pv_status=0
+  tar -czf "$target/system/k3s-storage.tar.gz" -C /var/lib/rancher/k3s/storage . || pv_status=$?
+  [ "$pv_status" -le 1 ] || exit "$pv_status"
+fi
+
+# Caddy：data 下是各域名证书私钥，config 下是 ip520 / xz 等站点的静态文件。
+# 不备的话，恢复后证书要重新签发、静态站要重新上传。
+if [ -d /var/lib/independent-caddy ]; then
+  caddy_status=0
+  tar -czf "$target/system/caddy-data.tar.gz" -C /var/lib/independent-caddy . || caddy_status=$?
+  [ "$caddy_status" -le 1 ] || exit "$caddy_status"
+fi
+
+cp -a /etc/independent-deploy.d "$target/system/" 2>/dev/null || true
+cp -a /usr/local/sbin/deploy-all-sites "$target/system/" 2>/dev/null || true
+cp -a /usr/local/sbin/independent-k3s-firewall "$target/system/" 2>/dev/null || true
+cp -a /etc/systemd/system/deploy-all-sites.service "$target/system/" 2>/dev/null || true
+cp -a /etc/systemd/system/deploy-all-sites.timer "$target/system/" 2>/dev/null || true
+cp -a /etc/systemd/system/independent-k3s-firewall.service "$target/system/" 2>/dev/null || true
+cp -a /root/independent-migration/image-map.tsv "$target/system/" 2>/dev/null || true
+
+# 备份任务自身也要进包，否则换服务器/重装系统后「以后每天继续备份」的能力就丢了。
+# （2026-11-10 发现：恢复包里只有业务数据，没有 independent-backup 脚本和它的 timer）
+cp -a /usr/local/sbin/independent-backup "$target/system/" 2>/dev/null || true
+cp -a /etc/systemd/system/independent-backup.service "$target/system/" 2>/dev/null || true
+cp -a /etc/systemd/system/independent-backup.timer "$target/system/" 2>/dev/null || true
+cp -a /usr/local/sbin/backup-status                "$target/system/" 2>/dev/null || true
+cp -a /etc/systemd/system/backup-status.service     "$target/system/" 2>/dev/null || true
+cp -a /etc/systemd/system/backup-status.timer       "$target/system/" 2>/dev/null || true
+cp -a /usr/local/sbin/minipaas-panel-injector.py       "$target/system/" 2>/dev/null || true
+cp -a /etc/systemd/system/minipaas-panel-injector.service "$target/system/" 2>/dev/null || true
+cp -a /root/minipaas-install/ensure-ops-route.py      "$target/system/" 2>/dev/null || true
+cp -a /root/minipaas-install/install-backup-job.sh     "$target/system/" 2>/dev/null || true
+cp -a /root/minipaas-install/restore.sh           "$target/system/" 2>/dev/null || true
+# 发卡站后台界面定制的覆盖包（Pod 重建后由 ycyfaka-view-guard 回填，换机时需要带着走）
+cp -a /root/ycyfaka-overrides "$target/system/" 2>/dev/null || true
+
+cat > "$target/system/RESTORE-BACKUP-JOB.txt" <<'RESTORE'
+整套环境恢复（换机 / 重装系统后）：
+  1) 把本备份包上传到新服务器并解压，例如 /root/independent-backups/<stamp>
+  2) 新机先装同版本 k3s（版本见 manifests 里节点信息）
+  3) bash /root/minipaas-install/restore.sh /root/independent-backups/<stamp>
+  4) 按脚本结尾打印的人工步骤收尾（DNS / ufw / 逐域名验证）
+
+只需要恢复每日备份任务本身（业务已经在跑）：
+  cp system/independent-backup /usr/local/sbin/ && chmod 755 /usr/local/sbin/independent-backup
+  cp system/independent-backup.service system/independent-backup.timer /etc/systemd/system/
+  systemctl daemon-reload && systemctl enable --now independent-backup.timer
+RESTORE
+
+# 只导出「当前真正在用」的镜像。
+#
+# 旧写法是 `k3s ctr images list | grep '^localhost/minipaas/'`，也就是把本地所有
+# 历史 tag 全打包。MiniPaaS 每部署一次就新增一个 tag 且从不删除旧 tag，于是
+# 2026-11-10 jiexi520 累积到 22 个 tag（每个约 707MB），单日备份从 1.6GB 暴涨到
+# 10.8GB，磁盘只剩 14GB 时几乎把机器写满。
+# 现在改为从 Pod / Deployment 规格里取镜像引用，历史 tag 不再进备份，
+# 备份体积稳定在 1~2GB，与部署次数无关。
+local_managed_images="$(k3s ctr -n k8s.io images list -q 2>/dev/null | grep '^localhost/minipaas/' || true)"
+
+mapfile -t referenced_images < <(
+  {
+    # 运行中的 Pod（含 init 容器）：恢复时必须有
+    kubectl get pods -A -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{range .spec.initContainers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true
+    # Deployment 模板：Pod 被删时也能从规格里还原镜像引用
+    kubectl get deployments -A -o jsonpath='{range .items[*]}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true
+  } | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep '^localhost/minipaas/' || true
+)
+
+# 去重，并剔除本地镜像库里不存在的引用（否则 ctr images export 会整条失败）
+managed_images=()
+for ref in "${referenced_images[@]}"; do
+  [ -n "$ref" ] || continue
+  # Playwright 构建的 ak库存监控 镜像可从源码重建，体积约 2.68GB，不进备份
+  case "$ref" in
+    localhost/minipaas/mp-ak-eb22a2:*) continue ;;
+  esac
+  case " ${managed_images[*]-} " in
+    *" $ref "*) continue ;;
+  esac
+  if grep -Fxq "$ref" <<< "$local_managed_images"; then
+    managed_images+=("$ref")
+  fi
+done
+
+if [ "${#managed_images[@]}" -gt 0 ]; then
+  echo "Backing up ${#managed_images[@]} in-use image(s): ${managed_images[*]}"
+  k3s ctr -n k8s.io images export "$target/images/minipaas-managed-images.tar" "${managed_images[@]}"
+  image_tar_mb=$(( $(stat -c %s "$target/images/minipaas-managed-images.tar") / 1024 / 1024 ))
+  echo "Image archive size: ${image_tar_mb}MB"
+  # 超过 6GB 说明又有大量历史 tag 堆积（正常应在 1~2GB），需要清理 ctr 里的旧 tag
+  if [ "$image_tar_mb" -gt 6144 ]; then
+    echo "WARNING: image archive is ${image_tar_mb}MB, check for unused localhost/minipaas tags" >&2
+  fi
+else
+  echo "WARNING: no in-use minipaas images found, skipping image export" >&2
+fi
+
+(
+  cd "$target"
+  find . -type f ! -name SHA256SUMS -print0 \
+    | sort -z \
+    | xargs -0 sha256sum
+) > "$target/SHA256SUMS"
+
+chmod -R go-rwx "$target"
+ln -sfn "$target" "$backup_root/latest"
+trap - ERR
+
+# Keep only the newest recovery packages on the VPS. Off-server Windows
+# copies are not affected by this cleanup.
+cleanup_incomplete_backups
+cleanup_old_backups
