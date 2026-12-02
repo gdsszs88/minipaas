@@ -142,7 +142,7 @@ def cmd_list(opts):
         domain = (hosts[0] if hosts else "-") + (" +%d" % (len(hosts) - 1) if len(hosts) > 1 else "")
         print("%-12s %-30s %-9s %s | %s" % (
             app.get("name"), domain, app.get("status"),
-            (app.get("image") or "").replace("localhost/minipaas/", ""),
+            (rec.get("image") or app.get("image") or "").replace("localhost/minipaas/", ""),
             rec.get("pvc", "-"),
         ))
 

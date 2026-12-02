@@ -12,6 +12,8 @@
 
 默认镜像：`/etc/fk-sites/dj-image` = `localhost/minipaas/dj-faka:20261202`，`/etc/fk-sites/ycy-image` = `localhost/minipaas/ycy-faka:20261202`
 
+> `--list` 的「镜像」列显示的是**下次升级会用到的镜像**（存在站点记录里的），不是容器此刻运行的 tag。同一个镜像常有好几个别名，看到 `mp-fk1-4f0ed9:1796202744` 这类旧名字属于正常，实际内容一样。
+
 | 文件 | 作用 |
 |---|---|
 | `/usr/local/bin/djs-new-site` | dujiao-next 建站工具 |
