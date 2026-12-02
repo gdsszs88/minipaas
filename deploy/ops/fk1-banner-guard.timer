@@ -1,10 +1,10 @@
 [Unit]
-Description=Run fk1-banner-guard every 5 minutes
+Description=Run fk1-banner-guard every minute (MiniPaaS 每 10 分钟重写一次 Caddy 配置)
 
 [Timer]
 OnBootSec=120s
-OnUnitActiveSec=300s
-AccuracySec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target
