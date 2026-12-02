@@ -280,6 +280,29 @@ k3s kubectl -n minipaas-apps exec deploy/mp-ycyfk-be7ccc -- tar cf - -C /app dat
 ls -lh /root/independent-backups | tail -5
 ```
 
+### 每日自动备份里有什么
+
+服务器上 `independent-backup.timer` 每天 **03:32** 自动跑一次，产物在 `/root/independent-backups/<时间戳>/`（旧的按保留策略自动清）。除了业务数据，**建站工具链也在包里**：
+
+| 包内路径 | 内容 |
+|---|---|
+| `system/djs-new-site`、`system/ycy-new-site` | 建站脚本本体 |
+| `system/fksites-lib/common.py` | 两个脚本共用的 API / k3s 封装 |
+| `system/fk-sites/` | 默认镜像、redis 库号表、本手册，以及 `sites/<站名>.json`（应用 id、数据卷名、后台账号密码，600 权限） |
+| `system/RESTORE-BACKUP-JOB.txt` | 恢复步骤（含只恢复工具链的几行命令） |
+
+换机器时 `restore.sh` 会自动把上面这些装回 `/usr/local/bin`、`/usr/local/lib/fksites`、`/etc/fk-sites`，不用手工抄脚本。
+
+手动补做一次（比如刚改完脚本想立刻进包）：
+
+```bash
+systemctl start independent-backup 2>/dev/null || systemctl start independent-backup.service
+systemctl is-active independent-backup.service     # inactive 即跑完
+ls -l /root/independent-backups/$(ls -t /root/independent-backups | head -1)/system/ | grep -E "new-site|fk-sites"
+```
+
+> ⚠️ `sites/*.json` 里是各站后台账号密码的明文（文件 600，备份目录 700）。备份包等同机密文件，别随手丢到公开网盘。
+
 ### 恢复
 
 ```bash
