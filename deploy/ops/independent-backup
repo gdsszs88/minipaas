@@ -314,6 +314,15 @@ cp -a /root/minipaas-install/restore.sh           "$target/system/" 2>/dev/null 
 # 发卡站后台界面定制的覆盖包（Pod 重建后由 ycyfaka-view-guard 回填，换机时需要带着走）
 cp -a /root/ycyfaka-overrides "$target/system/" 2>/dev/null || true
 
+# 一发多站工具链（2026-12-02 新增）：建站脚本、公共库、站点登记表。
+# 登记表 /etc/fk-sites/sites/*.json 里存着每站的应用 id、数据卷名、后台账号密码，
+# 丢了就等于「站还在、但不知道它叫什么、密码是什么」，必须随包走。
+cp -a /usr/local/bin/djs-new-site "$target/system/" 2>/dev/null || true
+cp -a /usr/local/bin/ycy-new-site "$target/system/" 2>/dev/null || true
+mkdir -p "$target/system/fksites-lib"
+cp -a /usr/local/lib/fksites/common.py "$target/system/fksites-lib/" 2>/dev/null || true
+cp -a /etc/fk-sites "$target/system/fk-sites" 2>/dev/null || true
+
 cat > "$target/system/RESTORE-BACKUP-JOB.txt" <<'RESTORE'
 整套环境恢复（换机 / 重装系统后）：
   1) 把本备份包上传到新服务器并解压，例如 /root/independent-backups/<stamp>
@@ -325,6 +334,12 @@ cat > "$target/system/RESTORE-BACKUP-JOB.txt" <<'RESTORE'
   cp system/independent-backup /usr/local/sbin/ && chmod 755 /usr/local/sbin/independent-backup
   cp system/independent-backup.service system/independent-backup.timer /etc/systemd/system/
   systemctl daemon-reload && systemctl enable --now independent-backup.timer
+
+恢复一发多站建站工具（djs-new-site / ycy-new-site）：
+  install -m 755 system/djs-new-site system/ycy-new-site /usr/local/bin/
+  install -d /usr/local/lib/fksites && install -m 644 system/fksites-lib/common.py /usr/local/lib/fksites/
+  cp -a system/fk-sites /etc/fk-sites && chmod 700 /etc/fk-sites/sites
+  djs-new-site --list && ycy-new-site --list        # 能列出站点即恢复成功
 RESTORE
 
 # 只导出「当前真正在用」的镜像。
