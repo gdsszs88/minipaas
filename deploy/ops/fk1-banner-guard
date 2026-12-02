@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
-# fk1 首页公告横幅守护：
-#   1) 配置被改写/回滚时，把横幅补回去（按内容哈希判断，避免无谓 reload）
-#   2) 程序更新导致入口 JS 哈希失效时，回退原始配置，避免首页白屏
+# fk1 首页公告横幅守护（每 5 分钟跑一次，幂等）
+#
+# 背景：横幅是 Caddy 对 / 返回一页「SPA 骨架 + 内联脚本」，骨架里写死了前台的入口资源哈希
+#      （/assets/index-XXXX.js|css）。前台一重新构建，哈希就变，骨架会指向不存在的文件 → 白屏。
+#
+# 本脚本处理三种情况：
+#   1. ConfigMap 被回滚成原版           → 补回横幅版
+#   2. 横幅版引用的资源已失效           → 从线上真实 index.html 取新哈希，就地改写横幅版再应用
+#   3. 改写后仍不可用                   → 回退原版，保证站点能打开（宁可没有横幅也不能白屏）
 set -uo pipefail
 LOG=/var/log/fk1-banner-guard.log
 NS=default
 CM=independent-caddy-config
 PATCHED=/root/Caddyfile.new
 ORIG=/root/Caddyfile.backup
-ASSET=/assets/index-CGwSCiEK.js
+HOST=fk1.smile520.top
 
 say(){ echo "$(date -u '+%F %T') $*" >> "$LOG"; }
+h(){ sha256sum "$1" | awk '{print $1}'; }
+cm_data(){ kubectl get cm -n "$NS" "$CM" -o jsonpath='{.data.Caddyfile}' 2>/dev/null; }
 
 POD=$(kubectl get pods -n "$NS" --no-headers 2>/dev/null | awk '/caddy/{print $1; exit}')
 [ -n "${POD:-}" ] || exit 0
@@ -24,17 +32,53 @@ apply(){
   return 0
 }
 
-h(){ sha256sum "$1" | awk '{print $1}'; }
+# 配置文件里引用的入口资源是否都还活着
+# 注意：前台对不存在的 /assets/* 会走 SPA 回退返回 200 text/html，
+#      所以不能只看状态码，必须校验 Content-Type，否则白屏也会被判成"正常"。
+assets_ok(){
+  local file="$1" a code ctype
+  for a in $(grep -oE '/assets/index-[A-Za-z0-9_-]+\.(js|css)' "$file" | sort -u); do
+    ctype=$(curl -sk --resolve "$HOST:443:127.0.0.1" -o /dev/null -w '%{http_code} %{content_type}' "https://$HOST$a" --max-time 8)
+    code=${ctype%% *}
+    [ "$code" = "200" ] || { say "资源 $a -> $code"; return 1; }
+    case "$a" in
+      *.js)  printf '%s' "$ctype" | grep -qi 'javascript' || { say "资源 $a 被 SPA 回退顶替：$ctype"; return 1; } ;;
+      *.css) printf '%s' "$ctype" | grep -qi 'text/css'   || { say "资源 $a 被 SPA 回退顶替：$ctype"; return 1; } ;;
+    esac
+  done
+  return 0
+}
 
-CUR=$(kubectl get cm -n "$NS" "$CM" -o jsonpath='{.data.Caddyfile}' 2>/dev/null | sha256sum | awk '{print $1}')
+# 用线上真实 index.html 里的哈希替换横幅骨架里的旧哈希
+refresh_assets(){
+  local live js css old_js old_css
+  live=$(curl -sk --resolve "$HOST:443:127.0.0.1" "https://$HOST/index.html" --max-time 10) || return 1
+  js=$(printf '%s' "$live" | grep -oE '/assets/index-[A-Za-z0-9_-]+\.js' | head -1)
+  css=$(printf '%s' "$live" | grep -oE '/assets/index-[A-Za-z0-9_-]+\.css' | head -1)
+  [ -n "${js:-}" ] && [ -n "${css:-}" ] || { say "线上 index.html 取不到哈希"; return 1; }
+  old_js=$(grep -oE '/assets/index-[A-Za-z0-9_-]+\.js' "$PATCHED" | head -1)
+  old_css=$(grep -oE '/assets/index-[A-Za-z0-9_-]+\.css' "$PATCHED" | head -1)
+  [ "$js" = "$old_js" ] && [ "$css" = "$old_css" ] && { say "哈希未变，仍失效"; return 1; }
+  cp -a "$PATCHED" "$PATCHED.bak-$(date -u +%s)"
+  sed -i -e "s#$old_js#$js#g" -e "s#$old_css#$css#g" "$PATCHED" || return 1
+  say "入口资源已更新 $old_js -> $js ；$old_css -> $css"
+  return 0
+}
+
+CUR=$(cm_data | sha256sum | awk '{print $1}')
 [ -n "${CUR:-}" ] || exit 0
 HP=$(h "$PATCHED"); HO=$(h "$ORIG")
-[ "$CUR" = "$HP" ] && exit 0          # 已经是横幅版，什么都不做
-[ "$CUR" != "$HO" ] && exit 0         # 既不是原版也不是横幅版，说明被人为改过，不插手
 
-CODE=$(curl -sk --resolve fk1.smile520.top:443:127.0.0.1 -o /dev/null -w '%{http_code}' "https://fk1.smile520.top$ASSET" --max-time 8)
 if [ "$CUR" = "$HO" ]; then
-  [ "$CODE" = "200" ] && apply "$PATCHED" && say "配置回滚到原版，已补回横幅"
-else
-  [ "$CODE" != "200" ] && apply "$ORIG" && say "入口资源 $ASSET 失效($CODE)，已回退原版避免白屏"
+  if assets_ok "$PATCHED"; then
+    apply "$PATCHED" && say "配置回滚到原版，已补回横幅"
+  fi
+elif [ "$CUR" = "$HP" ]; then
+  if ! assets_ok "$PATCHED"; then
+    if refresh_assets && assets_ok "$PATCHED" && apply "$PATCHED"; then
+      say "横幅资源失效，已按新哈希重建"
+    else
+      apply "$ORIG" && say "横幅资源无法修复，已回退原版避免白屏"
+    fi
+  fi
 fi

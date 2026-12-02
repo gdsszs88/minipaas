@@ -1,18 +1,22 @@
-/* 首页公告：把程序自带的弹窗改成页面顶部横幅，仅在首页显示 */
+/* 首页公告：把程序自带的弹窗改成页面顶部横幅，仅在首页显示。
+ * 注意：新版前台导航栏是 position:fixed;top:0;z-index:50，横幅必须 fixed 置顶(z-index 更高)
+ * 并把导航栏整体下移、给 body 补上等高 padding，否则横幅会被导航栏整个盖住。 */
 (function () {
-  var KEY = 'fk1_ann_bar_closed';
+  var KEYBASE = 'fk1_ann_closed_';
   var pending = null;
+  var ver = 'v';
   var bar = null;
   var closed = false;
-  try { closed = sessionStorage.getItem(KEY) === '1'; } catch (e) {}
 
   var CSS = ''
     + '[aria-labelledby="announcement-modal-title"]{display:none!important}'
     + 'div.fixed.inset-0:has([aria-labelledby="announcement-modal-title"]){display:none!important}'
-    + '#fk1-ann{position:relative;z-index:2;display:flex;align-items:flex-start;gap:10px;'
+    + '#fk1-ann{position:fixed;top:0;left:0;right:0;z-index:60;display:flex;align-items:flex-start;gap:10px;'
     + 'padding:11px 44px 11px 18px;box-sizing:border-box;width:100%;'
-    + 'background:var(--ui-accent-soft,rgba(0,113,227,.14));'
+    + 'background-color:var(--ui-bg-elevated,#fff);'
+    + 'background-image:linear-gradient(var(--ui-accent-soft,rgba(0,113,227,.14)),var(--ui-accent-soft,rgba(0,113,227,.14)));'
     + 'border-bottom:1px solid var(--ui-border,rgba(0,0,0,.12));'
+    + 'box-shadow:0 1px 6px rgba(0,0,0,.06);'
     + 'color:var(--ui-text-primary,#111);font-size:14px;line-height:1.65;'
     + 'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}'
     + '#fk1-ann .ico{flex:0 0 auto;display:grid;place-items:center;width:20px;height:20px;margin-top:2px;'
@@ -75,6 +79,36 @@
     return '';
   }
 
+  function navBar() {
+    var n = document.querySelector('#app nav');
+    if (!n) n = document.querySelector('nav');
+    return n;
+  }
+
+  /* 把固定导航栏整体下移横幅高度，并给 body 补等高的上内边距 */
+  function syncOffset() {
+    if (!bar) return;
+    var h = Math.round(bar.getBoundingClientRect().height);
+    if (!h) return;
+    var n = navBar();
+    if (n) {
+      if (n.style.getPropertyValue('top') !== h + 'px') n.style.setProperty('top', h + 'px', 'important');
+    }
+    if (document.body.style.paddingTop !== h + 'px') document.body.style.paddingTop = h + 'px';
+  }
+
+  function clearOffset() {
+    var n = navBar();
+    if (n) n.style.removeProperty('top');
+    document.body.style.paddingTop = '';
+  }
+
+  function unmount() {
+    if (bar && bar.parentNode) bar.parentNode.removeChild(bar);
+    bar = null;
+    clearOffset();
+  }
+
   function mount() {
     if (bar || closed || !pending || location.pathname !== '/') return;
     bar = document.createElement('div');
@@ -87,11 +121,14 @@
     var x = bar.querySelector('.x');
     x.addEventListener('click', function () {
       closed = true;
-      try { sessionStorage.setItem(KEY, '1'); } catch (e) {}
-      if (bar && bar.parentNode) bar.parentNode.removeChild(bar);
-      bar = null;
+      try { sessionStorage.setItem(KEYBASE + ver, '1'); } catch (e) {}
+      unmount();
     });
-    document.body.insertBefore(bar, document.body.firstChild);
+    document.body.appendChild(bar);
+    syncOffset();
+    /* 字体/图片加载后高度可能变化，补两次校准 */
+    setTimeout(syncOffset, 60);
+    setTimeout(syncOffset, 400);
   }
 
   function load() {
@@ -101,6 +138,8 @@
       .then(function (j) {
         var a = j && j.data && j.data.announcement;
         if (!a) return;
+        ver = String(a.version || 'v');
+        try { closed = sessionStorage.getItem(KEYBASE + ver) === '1'; } catch (e) {}
         var html = sanitize(pickLang(a.content)).trim();
         if (!html) return;
         if (!html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, '').trim()) return;
@@ -117,12 +156,16 @@
       new MutationObserver(hideModal).observe(document.documentElement, { childList: true, subtree: true });
     }
     load();
-    /* SPA 路由切换：离开首页移除横幅，回到首页再挂上 */
+    window.addEventListener('resize', syncOffset);
+    window.addEventListener('orientationchange', syncOffset);
+    /* SPA 路由切换：离开首页移除横幅，回到首页再挂上；每轮顺带校准偏移 */
     setInterval(function () {
       if (location.pathname !== '/') {
-        if (bar && bar.parentNode) { bar.parentNode.removeChild(bar); bar = null; }
+        if (bar) unmount();
       } else if (!bar && !closed && pending) {
         mount();
+      } else if (bar) {
+        syncOffset();
       }
     }, 600);
   }
