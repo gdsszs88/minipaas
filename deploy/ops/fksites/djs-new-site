@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""fk-new-site —— 用一份镜像批量开 dujiao-next（发卡）站。
+"""djs-new-site —— 用一份镜像批量开 dujiao-next（发卡）站。
 
 一条命令完成：建镜像模式应用 → 绑域名 → 部署 → 挂数据卷（db/uploads/logs）。
 
 常用：
-  fk-new-site <站名> <域名>          新建站点
-  fk-new-site --list                 列出所有镜像站
-  fk-new-site --rm <站名> [--purge]  删站（--purge 连数据卷一起删）
-  fk-new-site --upgrade <站名> [镜像] 换镜像升级（保留数据与域名）
-  fk-new-site --repair <站名>         重新挂回数据卷（面板点过“部署”后跑）
-  fk-new-site --image <镜像>         修改默认镜像（之后新建都用它）
+  djs-new-site <站名> <域名>          新建站点
+  djs-new-site --list                 列出所有镜像站
+  djs-new-site --rm <站名> [--purge]  删站（--purge 连数据卷一起删）
+  djs-new-site --upgrade <站名> [镜像] 换镜像升级（保留数据与域名）
+  djs-new-site --repair <站名>         重新挂回数据卷（面板点过“部署”后跑）
+  djs-new-site --image <镜像>         修改默认镜像（之后新建都用它）
 """
 import json
 import os
@@ -91,7 +91,7 @@ def cmd_create(site, domain, opts):
 
     image = opts.get("image") or c.read_conf("dj-image")
     if not image:
-        c.die("没有默认镜像，先执行: fk-new-site --image <镜像>")
+        c.die("没有默认镜像，先执行: djs-new-site --image <镜像>")
     port = int(opts.get("port") or 8080)
     size = opts.get("pvc-size") or "2Gi"
     redis_host = opts.get("redis-host") or DEFAULT_REDIS_HOST
@@ -327,7 +327,7 @@ def main():
     if not pos:
         usage()
     if len(pos) < 2:
-        c.die("用法: fk-new-site <站名> <域名>")
+        c.die("用法: djs-new-site <站名> <域名>")
     cmd_create(pos[0], pos[1], opts)
 
 

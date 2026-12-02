@@ -1,87 +1,352 @@
-# 一发多站（镜像模式）
+# 发卡站运维手册（一发多站 · 镜像模式）
 
-一台服务器上开多个同样的发卡站：只构建一次镜像，之后每个站都是一个独立的
-MiniPaaS 应用（独立 Deployment / Secret / 目录 / 域名），环境变量和数据各自隔离。
+> 服务器：`root@192.129.217.73`　文档更新：2026-12-02
+> 原则：**同一份镜像，每站一个独立应用**。改镜像只改镜像 tag，不动数据。
 
-安装位置：
+## 0. 现在有什么
+
+| 站点 | 面板名称 | 工作负载 | 域名 | 数据卷（2Gi） | 数据库 |
+|---|---|---|---|---|---|
+| dujiao-next 发卡 | `djsfk` | `mp-djsfk-d02140` | fk1.smile520.top | `mp-djsfk-d02140-data` | SQLite（卷内） |
+| 异次元发卡 | `ycyfk` | `mp-ycyfk-be7ccc` | fk.smile520.top | `mp-ycyfk-be7ccc-data` | MySQL `acg_faka`，表前缀 `acg_`（原站遗留，等于独占该库） |
+
+默认镜像：`/etc/fk-sites/dj-image` = `localhost/minipaas/dj-faka:20261202`，`/etc/fk-sites/ycy-image` = `localhost/minipaas/ycy-faka:20261202`
 
 | 文件 | 作用 |
 |---|---|
-| `/usr/local/bin/fk-new-site` | dujiao-next（发卡）建站工具 |
+| `/usr/local/bin/djs-new-site` | dujiao-next 建站工具 |
 | `/usr/local/bin/ycy-new-site` | 异次元发卡建站工具 |
 | `/usr/local/lib/fksites/common.py` | 两个脚本共用的 API / k3s 封装 |
-| `/etc/fk-sites/dj-image` | 新建 djs 站默认镜像 |
-| `/etc/fk-sites/ycy-image` | 新建 ycy 站默认镜像 |
 | `/etc/fk-sites/sites/<站名>.json` | 每站记录（应用 id、域名、卷、后台账号密码，600 权限） |
 | `/etc/fk-sites/dj-redis.json` | redis 库号分配表 |
+| `/etc/fk-sites/README.md` | 本手册副本 |
 
-## 建站
+---
+
+## 1. 建站（一条命令）
+
+前置两件事，缺一不可：
+
+1. 域名 A 记录指向 `192.129.217.73`（Caddy 才能签证书，DNS 没生效会 502）。
+2. 面板有有效登录会话：浏览器打开 `http://127.0.0.1:9080` 登录一次。脚本是借你浏览器的会话调 API 的，会话 **24 小时**过期，过期后脚本会报「面板没有有效会话了」，重登再跑即可。
 
 ```bash
-fk-new-site  <站名> <域名>              # 例如 fk-new-site fk3 fk3.smile520.top
-ycy-new-site <站名> <域名>              # 例如 ycy-new-site yc2 fk2.smile520.top
+# dujiao-next 站
+djs-new-site  <站名> <域名>          # 例：djs-new-site fk3 fk3.smile520.top
+
+# 异次元发卡站
+ycy-new-site  <站名> <域名>          # 例：ycy-new-site  yc2 fk2.smile520.top
 ```
 
-一条命令做完：建镜像模式应用 → 绑域名 → 部署 → 建 2Gi 数据卷并挂好。
-djs 站会打印后台地址和随机管理员账号密码（`https://域名/admin/`）；
-ycy 站建好后打开域名走安装向导，数据库信息已由环境变量填好。
+脚本内部依次做 4 步，全程约 1-3 分钟：
 
-常用参数：
-
-| 参数 | 说明 |
-|---|---|
-| `--pvc-size 3Gi` | 数据卷大小，默认 2Gi |
-| `--port 8080` | 容器端口，默认 djs 8080 / ycy 80 |
-| `--redis-host H --redis-port P` | djs 站用别的 redis（默认共用 `fk1-redis`） |
-| `--bundled` | 仅 ycy：容器内自带 MariaDB+Redis，完全隔离，但每站多 300-400MB 内存 |
-| `--admin-user / --admin-pass` | 仅 djs：指定初始管理员账号 |
-
-## 日常
-
-```bash
-fk-new-site --list                          # 列站
-ycy-new-site --list
-fk-new-site --upgrade fk3 <新镜像>           # 换镜像，保留数据与域名
-fk-new-site --repair fk3                    # 面板点过“部署”后补挂数据卷
-fk-new-site --rm fk3                        # 删站，保留数据卷
-fk-new-site --rm fk3 --purge                # 删站并删卷（数据不可恢复）
-fk-new-site --import fk3                    # 把面板里已有的站纳入管理
+```
+建镜像模式应用（sourceType=image） → 绑域名 → 部署 → 建 2Gi 卷并挂到容器
 ```
 
-## 换镜像（发新版）
+**djs 站**完成后终端会打印后台地址和随机管理员账号：
+
+```
+完成：fk3  https://fk3.smile520.top
+  后台: https://fk3.smile520.top/admin/  账号 admin  密码 Fkxxxxxxxx
+  数据卷: mp-fk3-xxxxxx-data（2Gi），记录: /etc/fk-sites/sites/fk3.json
+```
+
+→ 立刻打开 `/admin/` 登录，第一件事改密码。**录商品之前先跑 `djs-new-site --list` 确认卷挂上了**（看「数据卷」列不是 `-`）。
+
+**ycy 站**完成后直接打开域名走安装向导，MySQL 连接信息已由环境变量填好（不用手填），装完进后台改密码。数据落在容器的 `/app/data`（卷内）。
+
+### 常用参数
+
+| 参数 | 适用 | 说明 |
+|---|---|---|
+| `--pvc-size 3Gi` | 两者 | 数据卷大小，默认 2Gi |
+| `--port 8080` | 两者 | 容器端口，默认 djs 8080 / ycy 80 |
+| `--redis-host H --redis-port P` | djs | 用别的 redis，默认共用 `fk1-redis` |
+| `--redis-db 8` | djs | 手动指定库号（缓存用 8、队列用 9） |
+| `--admin-user X --admin-pass Y` | djs | 指定初始管理员，不写就随机 |
+| `--prefix acg_xx_` | ycy | 指定表前缀，默认 `acg_<站名>_` |
+| `--bundled` | ycy | 容器内自带 MariaDB+Redis，完全隔离，但每站多 300-400MB 内存 |
+| `--no-deploy` | 两者 | 只建应用不部署，之后自己在面板点部署（点完记得 `--repair`） |
+
+---
+
+## 2. 日常命令速查
 
 ```bash
-# 1) 让面板按 git 构建一次（新建一个临时 git 应用，或改现有 git 应用的提交）
-# 2) 把新镜像打成稳定 tag
+djs-new-site --list                       # 列 djs 站（站名/域名/状态/镜像/卷）
+ycy-new-site --list                       # 列 ycy 站
+
+djs-new-site --upgrade fk3 [新镜像]        # 换镜像升级，保留数据与域名
+djs-new-site --repair  fk3                # 面板点过"部署"后，把数据卷挂回来
+djs-new-site --import  fk3                # 把面板里手工建的站纳入管理
+djs-new-site --image localhost/minipaas/dj-faka:20261210   # 改默认镜像
+djs-new-site --rm fk3 [--purge]           # 删站（--purge 连数据卷一起删）
+```
+
+`ycy-new-site` 的用法完全一样。
+
+> 脚本建的站就是面板里的正常应用：面板列表能看到、能改环境变量、能看日志和部署历史、能回滚镜像。**唯一改不了的是镜像地址本身**（面板配置里没有这个字段），换版本用 `--upgrade`。
+
+---
+
+## 3. 事故：不小心在面板点了「部署」，数据卷被冲掉
+
+### 现象
+
+站还能打开，但商品/订单/设置全空，像换了台新站；后台能登录，数据「丢了」。
+
+### 原因
+
+MiniPaaS 每次部署都会 `kubectl apply` 一份**不含 volumes 的 manifest**，把数据卷挂载抹掉。容器于是用镜像层的空数据库启动。**数据没有丢，一直在 PVC 里**。
+
+### 修：一条命令
+
+```bash
+djs-new-site --repair fk3          # djs 站
+ycy-new-site --repair yc2          # ycy 站
+```
+
+输出 `已重新挂载 mp-fk3-xxxxxx-data → mp-fk3-xxxxxx` 即完成，Pod 会自动滚动重启，刷新页面数据回来。
+
+### 修：手写 kubectl（脚本不可用时）
+
+先取部署名和数据卷名：
+
+```bash
+k3s kubectl -n minipaas-apps get deploy | grep -E "fk3|mp-"
+k3s kubectl -n minipaas-apps get pvc | grep fk3
+```
+
+**djs 站**（挂 `/app/db`、`/app/uploads`、`/app/logs`，带 subPath）：
+
+```bash
+D=mp-fk3-xxxxxx                      # 换成实际部署名
+V=mp-fk3-xxxxxx-data                 # 换成实际卷名
+k3s kubectl -n minipaas-apps patch deploy $D --type=strategic -p '{
+  "spec":{"template":{"spec":{
+    "volumes":[{"name":"app-data","persistentVolumeClaim":{"claimName":"'$V'"}}],
+    "containers":[{"name":"app","volumeMounts":[
+      {"name":"app-data","mountPath":"/app/db","subPath":"db"},
+      {"name":"app-data","mountPath":"/app/uploads","subPath":"uploads"},
+      {"name":"app-data","mountPath":"/app/logs","subPath":"logs"}
+    ]}]
+  }}}}'
+k3s kubectl -n minipaas-apps rollout status deploy/$D --timeout=240s
+```
+
+**ycy 站**（只挂 `/app/data`，无 subPath）：
+
+```bash
+D=mp-yc2-xxxxxx
+V=mp-yc2-xxxxxx-data
+k3s kubectl -n minipaas-apps patch deploy $D --type=strategic -p '{
+  "spec":{"template":{"spec":{
+    "volumes":[{"name":"app-data","persistentVolumeClaim":{"claimName":"'$V'"}}],
+    "containers":[{"name":"app","volumeMounts":[
+      {"name":"app-data","mountPath":"/app/data"}
+    ]}]
+  }}}}'
+k3s kubectl -n minipaas-apps rollout status deploy/$D --timeout=240s
+```
+
+### 验证挂回来了
+
+```bash
+# 看卷和挂载点
+k3s kubectl -n minipaas-apps get deploy $D -o jsonpath='{.spec.template.spec.volumes}{"\n"}{.spec.template.spec.containers[0].volumeMounts}{"\n"}'
+
+# djs：能看到 dujiao.db 就对了
+k3s kubectl -n minipaas-apps exec deploy/$D -- ls -l /app/db
+
+# ycy：能看到 config/install/themes 就对了
+k3s kubectl -n minipaas-apps exec deploy/$D -- ls /app/data
+```
+
+> 记住这条：**以后升级用 `--upgrade`，别在面板点「部署」**。真点了就 `--repair`，一行解决。
+
+---
+
+## 4. 删站（含删数据卷）
+
+### 4.1 用脚本（推荐）
+
+```bash
+djs-new-site --rm fk3              # 删应用+域名+Secret，数据卷保留（可回滚）
+djs-new-site --rm fk3 --purge      # 删应用，同时删数据卷（数据不可恢复）
+```
+
+会要求输入站名确认；加 `--yes` 跳过确认。`--purge` 还会回收 redis 库号和站点记录。
+
+### 4.2 在面板删（脚本不删卷！）
+
+面板删除要求输入应用名，会删掉 Deployment / Service / Secret / Caddy 路由和 state 记录，**但 PVC 是留下的**——面板里看不到站了，卷和 2Gi 数据还占着盘。
+
+删完必须手动清卷：
+
+```bash
+# 1) 找卷名（按站名前缀找，mp-<站名>-<id后6位>-data）
+k3s kubectl -n minipaas-apps get pvc | grep fk3
+
+# 2) 删卷（local-path 回收策略是 Delete，删了 PVC 连磁盘目录一起回收）
+k3s kubectl -n minipaas-apps delete pvc mp-fk3-xxxxxx-data
+
+# 3) 确认没了
+k3s kubectl -n minipaas-apps get pvc | grep fk3 || echo "卷已清理"
+k3s kubectl -n minipaas-apps get deploy | grep fk3 || echo "工作负载已清理"
+df -h / | tail -1
+```
+
+⚠️ 卷删了就是删了，只能靠备份恢复。删前建议先备份（见第 6 节）。
+
+### 4.3 站点记录和残留
+
+```bash
+rm -f /etc/fk-sites/sites/fk3.json        # 站点记录（含后台密码）
+cat /etc/fk-sites/dj-redis.json           # 看 redis 库号是否还占着，可手工删掉对应行
+```
+
+### 4.4 ycy 站：数据库里的表还在
+
+ycy 默认共用 MySQL `acg_faka`，用 `ycy-new-site` 新建的站各用一套 `acg_<站名>_` 前缀的表。删站不会删表，确认不要了再清。
+
+> ⚠️ 现有的 `ycyfk` 是原「异次元发卡」改名来的，它的 `ACG_DB_PREFIX` 是 `acg_`（历史遗留，没加站名），表名就是 `acg_commodity`、`acg_config` 这种。所以**删 ycyfk 时下面这段等于清空整个 `acg_faka` 库**，动手前务必先看清单再执行。新建站请用默认的 `acg_<站名>_`，不要手动写 `acg_`。
+
+先确认某站的实际前缀：
+
+```bash
+k3s kubectl -n minipaas-apps get secret mp-<站名>-<id>-env -o go-template='{{range $k,$v := .data}}{{$k}}={{$v|base64decode}}{{"\n"}}{{end}}' | grep ACG_DB_PREFIX
+```
+
+```bash
+# 取数据库密码（从站点的环境变量 Secret 里读，最可靠）
+PW=$(k3s kubectl -n minipaas-apps get secret mp-yc2-xxxxxx-env -o jsonpath='{.data.ACG_DB_PASSWORD}' | base64 -d)
+
+# 先看有哪些表
+k3s kubectl -n minipaas-data exec db-mysql-6e8c33-0 -- \
+  mysql -uminipaas -p"$PW" -N -e "SELECT table_name FROM information_schema.tables WHERE table_schema='acg_faka' AND table_name LIKE 'acg\_yc2\_%'"
+
+# 确认无误后逐表删除（保留其它站）
+for t in $(k3s kubectl -n minipaas-data exec db-mysql-6e8c33-0 -- \
+    mysql -uminipaas -p"$PW" -N -e "SELECT table_name FROM information_schema.tables WHERE table_schema='acg_faka' AND table_name LIKE 'acg\_yc2\_%'"); do
+  k3s kubectl -n minipaas-data exec db-mysql-6e8c33-0 -- \
+    mysql -uminipaas -p"$PW" acg_faka -e "DROP TABLE IF EXISTS \`$t\`"
+done
+```
+
+（`--bundled` 建的站不共用库，卷一删数据库跟着没了，不用做这步。）
+
+---
+
+## 5. 换镜像 / 发新版
+
+```bash
+# 1) 拿到新镜像：面板里让某个 git 应用构建一次，日志里能看到镜像地址
+k3s crictl images | grep mp-
+
+# 2) 打稳定 tag（以后都指向它，各站统一版本）
 k3s ctr -n k8s.io images tag localhost/minipaas/mp-xxx-xxxxxx:<时间戳> \
     localhost/minipaas/dj-faka:20261210
-# 3) 设为默认 + 逐个升级
-fk-new-site --image localhost/minipaas/dj-faka:20261210
-fk-new-site --upgrade fk3
+
+# 3) 设为默认，之后新建的站都用它
+djs-new-site --image localhost/minipaas/dj-faka:20261210
+
+# 4) 逐站升级（保数据保域名，会自动把卷挂回去）
+djs-new-site --upgrade fk3
+djs-new-site --upgrade fk4
 ```
 
-## 六个坑
+**不要**在面板点「部署」升级，那会冲掉卷挂载。全部升完可以 `k3s crictl rmi` 清掉旧镜像省盘。
 
-1. **在面板里点“部署”会冲掉数据卷挂载**（MiniPaaS 生成的 manifest 不含 volumes）。
-   挂载没了容器就用容器层的空库启动，看着像数据丢了。此时跑 `--repair <站名>`
-   即可挂回来，PVC 里的数据一直还在。所以日常升级请用 `--upgrade`，别在面板点部署。
-2. **三个密钥必须各站独立**：`APP_SECRET_KEY / JWT_SECRET / USER_JWT_SECRET`
-   每个站都是新建的随机值，共用了会导致 A 站登录态在 B 站有效。
-3. **djs 站共用 `fk1-redis`**，库号自动分配（2/3、4/5…，缓存/队列各一个），
-   最多 7 个站；分配表见 `/etc/fk-sites/dj-redis.json`。超了要给 redis 加库数或另起一台。
-4. **ycy 默认共用 MySQL**（库 `acg_faka`），每站用独立表前缀 `acg_<站名>_`。
-   备份/删站时表还在库里，需要按前缀单独处理。`--bundled` 可以完全隔离，但吃内存。
-5. **资源**：每站 2Gi 卷（服务器约剩 24G，约 10 站），ycy 站空载约 110MB 内存、
-   djs 站约 40MB，共享库模式下内存不是瓶颈。
-6. **域名要能解析到这台机器**（A 记录），Caddy 会自动签证书；DNS 没生效时站点会 502。
+---
 
-## 备份
+## 6. 备份与恢复
+
+### 备份（建议每周一次，删站/升级前必做）
 
 ```bash
-# djs 站：直接打包数据卷内容
-k3s kubectl -n minipaas-apps exec deploy/mp-<站名>-<id> -- tar czf - -C /app db uploads | \
-    gzip > /root/independent-backups/<站名>-$(date +%F).tar.gz
-# ycy 站：/app/data（含 config、install、themes、上传的 logo 等）
-k3s kubectl -n minipaas-apps exec deploy/mp-<站名>-<id> -- tar czf - -C /app data | \
-    gzip > /root/independent-backups/<站名>-$(date +%F).tar.gz
+TS=$(date +%Y%m%d-%H%M%S); mkdir -p /root/independent-backups
+
+# djs 站（SQLite + 上传文件）
+k3s kubectl -n minipaas-apps exec deploy/mp-djsfk-d02140 -- tar cf - -C /app db uploads \
+  | gzip > /root/independent-backups/djsfk-$TS.tar.gz
+
+# ycy 站（配置 + 上传的 logo/主题）
+k3s kubectl -n minipaas-apps exec deploy/mp-ycyfk-be7ccc -- tar cf - -C /app data \
+  | gzip > /root/independent-backups/ycyfk-$TS.tar.gz
+
+ls -lh /root/independent-backups | tail -5
+```
+
+### 恢复
+
+```bash
+# 1) 停掉站点，避免写入
+k3s kubectl -n minipaas-apps scale deploy/mp-djsfk-d02140 --replicas=0
+
+# 2) 用一个临时 Pod 把备份解到卷里
+k3s kubectl -n minipaas-apps apply -f - <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: restore-tmp, namespace: minipaas-apps}
+spec:
+  restartPolicy: Never
+  containers:
+  - name: job
+    image: localhost/minipaas/dj-faka:20261202
+    command: ["/bin/sh","-c","sleep 3600"]
+    volumeMounts: [{name: d, mountPath: /data}]
+  volumes:
+  - name: d
+    persistentVolumeClaim: {claimName: mp-djsfk-d02140-data}
+YAML
+
+# 3) 传备份进 Pod 再解开（在服务器本地传给 Pod）
+k3s kubectl -n minipaas-apps cp /root/independent-backups/djsfk-<TS>.tar.gz restore-tmp:/tmp/b.tar.gz
+k3s kubectl -n minipaas-apps exec restore-tmp -- tar xzf /tmp/b.tar.gz -C /data
+
+# 4) 删临时 Pod，启动站点
+k3s kubectl -n minipaas-apps delete pod restore-tmp
+k3s kubectl -n minipaas-apps scale deploy/mp-djsfk-d02140 --replicas=1
+```
+
+---
+
+## 7. 常见报错
+
+| 报错 | 原因 / 解决 |
+|---|---|
+| `面板没有有效会话了` | 浏览器登录一次 `http://127.0.0.1:9080` 再跑（会话 24h 过期） |
+| `面板里已经有叫 xxx 的应用了` | 站名重复，换一个，或先用 `--import xxx` 纳入管理 |
+| `没有默认镜像，先执行 ...` | `/etc/fk-sites/dj-image` 丢了，用 `--image <镜像>` 重设 |
+| `以下运行时密钥过弱、重复或仍为默认值` | 环境变量里的三个密钥重复或太短（手动建站常见），必须各站独立随机 |
+| 站点 502 | DNS 没解析到本机，或证书还没签下来；`k3s kubectl -n minipaas-apps logs deploy/<名>` 看应用是否启动 |
+| 站点能开但数据空 | 卷挂载被冲掉 → `--repair`（第 3 节） |
+| `数据卷 xxx 不存在` | 卷被删了，只能从备份恢复；确认是否误删 |
+| 磁盘满 | `df -h /`；`k3s crictl rmi --prune` 清旧镜像，`get pvc` 找无主卷 |
+
+资源现状：磁盘 24G 可用（每站 2Gi，约 10 站），内存约 1G 可用（djs 站 ~40MB、ycy 站 ~110MB、bundled 站 ~400MB）。
+
+---
+
+## 8. 一页速查
+
+```bash
+# 建站
+djs-new-site  fk3 fk3.smile520.top
+ycy-new-site  yc2 fk2.smile520.top
+
+# 看
+djs-new-site --list
+k3s kubectl -n minipaas-apps get pods,pvc | grep -E "fk3|fk4"
+
+# 误点部署后救数据
+djs-new-site --repair fk3
+
+# 升级
+djs-new-site --upgrade fk3
+
+# 删站（先备份！）
+djs-new-site --rm fk3 --purge
+k3s kubectl -n minipaas-apps delete pvc mp-fk3-xxxxxx-data    # 面板删的站要手动删卷
 ```
