@@ -1,4 +1,4 @@
-# 线上运维脚本（192.129.217.73）
+# 线上运维脚本（生产 VPS）
 
 本目录是生产服务器上实际运行的运维脚本与 systemd 单元的快照，改动时请先改这里再同步到服务器，避免只存在于机器上。
 
@@ -21,6 +21,7 @@
 | `firewall-guard` | 外部脚本重写 ufw/iptables 会丢掉 `-i lo` 与 `ESTABLISHED,RELATED`，导致 k3s 内部 6444 不通、站点回包被 DROP。每分钟补齐，并放行 46312 / 2096 面板端口 |
 | `fk1-banner-guard` | fk1（`fk1.smile520.top`）首页公告横幅是通过 ConfigMap `independent-caddy-config` 注入的；配置被回滚时按内容哈希补回，入口 JS 哈希失效时回退原版避免白屏 |
 | `ycyfaka-view-guard` | 发卡站后台界面定制写在镜像层的 `/var/www/html`（不在 PVC），Pod 重建会还原；检测到 `menu-update` 版本角标就整包回灌 `/root/ycyfaka-overrides/override.tgz` |
+| `fix-ycyfaka-view.py` | 生成上面那份定制：删后台公告区块与版本角标、品牌字样统一替换，改前自动备份到 `/data/backups/ycyfaka-view-<ts>` |
 
 ## fk1 首页横幅
 
